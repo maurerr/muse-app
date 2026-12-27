@@ -4,6 +4,18 @@ All notable changes to muse-app are listed here, newest first. The admin
 dashboard shows the entries between your previous version and the new one
 after a successful update.
 
+## 0.19.0 — 2026-12-28
+
+### Features
+
+- Long conversations no longer truncate old history once the prompt passes the previous cap. Past the overflow threshold, older turns are attached as `conversation_history.txt` and recent turns stay inline, and an oversized latest turn or tool result is attached as `prompt_context.txt` or `latest_turn.txt` with a bounded head/tail preview inline.
+- Overflow turns use a fresh Muse side chat and delete the old cached chat once the turn succeeds, so archived history cannot mix into a delta update.
+- Settings → Gateway behavior → Limits exposes the overflow threshold (default 350,000 characters) and how much recent context stays inline (default 120,000 characters). Set the threshold to 0 to disable overflow; `maxPromptChars` stays as a hard safety cap and now defaults to 650,000 characters.
+
+### Docs
+
+- Documented long-context overflow attachments, the new limits, and how overflow affects token usage reporting.
+
 ## 0.17.17 — 2026-12-25
 
 ### Features
