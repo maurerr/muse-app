@@ -146,6 +146,33 @@ test("integration checks report installed versions and update availability", asy
   // Current versions and unknown channel versions never offer an update.
   assert.equal(withIntegrationUpdates(checked, { latestVersion: "0.16.4" }).find((i) => i.id === "opencode").updateAvailable, false);
   assert.equal(withIntegrationUpdates(checked, {}).every((i) => i.updateAvailable === false), true);
+  // The Antigravity bundle tracks repo main, which is bumped at release prep
+  // before latest moves. A dev-first release must not hide its update behind
+  // a stale latest tag, and the running gateway version is the latest known
+  // main version when no dev check ran.
+  const agyInfo = byId.antigravity;
+  const devFirst = withIntegrationUpdates([agyInfo], {
+    versions: { latest: "0.17.17", dev: "0.19.0" },
+    channel: "latest",
+    currentVersion: "0.17.17",
+  })[0];
+  assert.equal(devFirst.latestVersion, "0.19.0");
+  assert.equal(devFirst.channel, "latest");
+  assert.equal(devFirst.updateAvailable, true);
+  const currentOnly = withIntegrationUpdates([{ ...agyInfo, installedVersion: "0.17.17" }], {
+    versions: { latest: "0.17.17" },
+    channel: "latest",
+    currentVersion: "0.19.0",
+  })[0];
+  assert.equal(currentOnly.latestVersion, "0.19.0");
+  assert.equal(currentOnly.updateAvailable, true);
+  const currentSame = withIntegrationUpdates([{ ...agyInfo, installedVersion: "0.19.0" }], {
+    versions: { latest: "0.17.17" },
+    channel: "latest",
+    currentVersion: "0.19.0",
+  })[0];
+  assert.equal(currentSame.latestVersion, "0.19.0");
+  assert.equal(currentSame.updateAvailable, false);
   // Local/git installs are reported but never offered an in-place update.
   writeFileSync(join(settingsDir, "settings.json"), JSON.stringify({ packages: ["git:github.com/shroomgaze/muse-app"] }));
   const gitPi = withIntegrationUpdates([inspectIntegration("pi", { env, cwd: dir })], { latestVersion: "9.9.9" })[0];
@@ -156,8 +183,17 @@ test("integration checks report installed versions and update availability", asy
   // Updating reinstalls the channel build through the host's own command.
   writeFileSync(join(settingsDir, "settings.json"), JSON.stringify({ packages: ["npm:pi-muse-app@dev"] }));
   const calls = [];
-  const spawnFn = (command, args) => {
+  const spawnFn = (command, args, options) => {
     calls.push({ command, args });
+    if (options?.env) assert.equal(options.env.npm_config_prefer_online, "true");
+    if (command === "pi") {
+      writeFileSync(join(piPkg, "package.json"), JSON.stringify({ name: "pi-muse-app", version: "0.19.0" }));
+    }
+    if (command === "opencode" && args[0] === "plugin" && args[1] === "add") {
+      const cachePkg = join(dir, ".cache", "opencode", "npm", "opencode-muse-app@dev", "333", "node_modules", "opencode-muse-app");
+      mkdirSync(cachePkg, { recursive: true });
+      writeFileSync(join(cachePkg, "package.json"), JSON.stringify({ name: "opencode-muse-app", version: "0.19.0" }));
+    }
     const child = new EventEmitter();
     queueMicrotask(() => child.emit("close", 0));
     return child;
@@ -166,6 +202,7 @@ test("integration checks report installed versions and update availability", asy
   const result = await updateIntegration("pi", { env, cwd: dir, spawnFn, log: () => {} });
   assert.deepEqual(calls, [{ command: "pi", args: ["install", "npm:pi-muse-app@dev"] }]);
   assert.equal(result.fromVersion, "0.17.0");
+  assert.equal(result.toVersion, "0.19.0");
   assert.equal(result.channel, "dev");
   // OpenCode update removes the configured entry before re-adding:
   // `plugin add` alone no-ops on an already-configured plugin and the
@@ -177,10 +214,25 @@ test("integration checks report installed versions and update availability", asy
     { command: "opencode", args: ["plugin", "add", "opencode-muse-app@dev"] },
   ]);
   assert.equal(ocResult.fromVersion, "0.16.4");
+  assert.equal(ocResult.toVersion, "0.19.0");
   assert.equal(ocResult.channel, "dev");
   // The cached generations are cleared too, or the re-add reuses them
   // while OpenCode's background service is running.
-  assert.equal(existsSync(join(dir, ".cache/opencode/npm/opencode-muse-app@dev")), false);
+  assert.equal(existsSync(join(dir, ".cache/opencode/npm/opencode-muse-app@dev/111")), false);
+  assert.equal(existsSync(join(dir, ".cache/opencode/npm/opencode-muse-app@dev/222")), false);
+  // A package manager that exits 0 but installs the old version (stale
+  // registry cache) must not be reported as a successful update.
+  writeFileSync(join(piPkg, "package.json"), JSON.stringify({ name: "pi-muse-app", version: "0.17.0" }));
+  const noopSpawn = (command, args) => {
+    calls.push({ command, args });
+    const child = new EventEmitter();
+    queueMicrotask(() => child.emit("close", 0));
+    return child;
+  };
+  await assert.rejects(
+    updateIntegration("pi", { env, cwd: dir, spawnFn: noopSpawn, log: () => {} }),
+    /did not change the installed version/,
+  );
 });
 
 test("integration API lists local agents and blocks remote install attempts", async () => {

@@ -399,6 +399,7 @@ export function startGateway(options = {}) {
           const data = withIntegrationUpdates(integrations, {
             versions,
             channel: status?.channel ?? null,
+            currentVersion: VERSION,
           });
           return sendJson(200, { data });
         }

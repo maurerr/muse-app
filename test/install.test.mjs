@@ -22,12 +22,16 @@ test("install plans per harness", () => {
 
 test("OpenCode install uses the native plugin CLI and prints concise setup steps", async () => {
   const lines = [];
-  await runInstall("opencode", { channel: "dev", log: (line) => lines.push(line), spawnFn: (_cmd, args) => {
+  let spawnOptions;
+  await runInstall("opencode", { channel: "dev", log: (line) => lines.push(line), spawnFn: (_cmd, args, options) => {
+    spawnOptions = options;
     assert.deepEqual(args, ["plugin", "add", "opencode-muse-app@dev"]);
     const child = new EventEmitter();
     queueMicrotask(() => child.emit("close", 0));
     return child;
   } });
+  assert.equal(spawnOptions.stdio, "inherit");
+  assert.equal(spawnOptions.env.npm_config_prefer_online, "true");
   assert.match(lines[0], /^\$ opencode plugin add opencode-muse-app@dev$/);
   assert.match(lines[1], /Restart OpenCode to load the plugin/);
   assert.match(lines[2], /Select `muse-app\/muse-spark-1\.3`/);

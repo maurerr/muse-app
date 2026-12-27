@@ -44,9 +44,9 @@ export function planInstall(target, { root = ROOT, local = false, home = homedir
   }
 }
 
-function runStep({ cmd, args }, spawnFn) {
+function runStep({ cmd, args }, spawnFn, env) {
   return new Promise((resolve, reject) => {
-    const child = spawnFn(cmd, args, { stdio: "inherit" });
+    const child = spawnFn(cmd, args, { stdio: "inherit", env });
     child.on("error", (e) => reject(new Error(e.code === "ENOENT" ? `${cmd} not found on PATH — install ${cmd} first, or run manually: ${cmd} ${args.join(" ")}` : e.message)));
     child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`${cmd} ${args.join(" ")} exited with ${code}`))));
   });
@@ -74,13 +74,16 @@ export function writeOpenCodeConfig(plan) {
   return { action: "written", path: plan.configPath };
 }
 
-export async function runInstall(target, { dryRun = false, log = console.log, spawnFn = spawn, ...opts } = {}) {
+export async function runInstall(target, { dryRun = false, log = console.log, spawnFn = spawn, env = process.env, ...opts } = {}) {
   const plan = planInstall(target, opts);
+  // A just-published tag can still sit behind a stale npm packument cache;
+  // nested package-manager commands then resolve the old version and exit 0.
+  const stepEnv = { ...env, npm_config_prefer_online: "true" };
   for (const step of plan.steps) {
     log(`$ ${step.cmd} ${step.args.join(" ")}`);
     if (!dryRun) {
-      if (log === console.log) await progressStep(`Installing for ${target}`, () => runStep(step, spawnFn));
-      else await runStep(step, spawnFn);
+      if (log === console.log) await progressStep(`Installing for ${target}`, () => runStep(step, spawnFn, stepEnv));
+      else await runStep(step, spawnFn, stepEnv);
     }
   }
   if (plan.config) {

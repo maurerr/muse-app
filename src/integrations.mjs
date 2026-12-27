@@ -266,16 +266,30 @@ export function inspectIntegration(name, { env = process.env, cwd = process.cwd(
  * update notice already uses). Local/git/legacy installs never get an
  * update offer: they refresh with muse-app itself or by hand.
  */
-export function withIntegrationUpdates(integrations, { latestVersion = null, channel = null, versions = null } = {}) {
+export function withIntegrationUpdates(integrations, { latestVersion = null, channel = null, versions = null, currentVersion = null } = {}) {
   // Each copy is compared against its own channel: the dist-tag in its
   // install spec when it has one (@dev stays on dev), else the gateway
   // channel. `versions` maps channel -> version; latestVersion/channel
   // remain as the single-channel shorthand.
   const byChannel = { ...(versions ?? {}) };
   if (channel && latestVersion && !(channel in byChannel)) byChannel[channel] = latestVersion;
+  // The Antigravity bundle is installed from repo main rather than npm, and
+  // main is bumped at release prep before latest moves. Compare it against the
+  // newest version any checked channel or the running gateway knows, so a dev
+  // first release doesn't hide its update behind a stale latest tag.
+  let bundleLatest = validVersion(currentVersion);
+  for (const value of Object.values(byChannel).map(validVersion).filter(Boolean)) {
+    if (!bundleLatest || compareVersions(value, bundleLatest) > 0) bundleLatest = value;
+  }
+  if (!channel) {
+    const fallback = validVersion(latestVersion);
+    if (fallback && (!bundleLatest || compareVersions(fallback, bundleLatest) > 0)) bundleLatest = fallback;
+  }
   return integrations.map((integration) => {
     const ownChannel = integration.installChannel ?? channel;
-    const latest = validVersion(ownChannel ? byChannel[ownChannel] : latestVersion);
+    const latest = integration.installKind === "bundle"
+      ? bundleLatest
+      : validVersion(ownChannel ? byChannel[ownChannel] : latestVersion);
     const updateAvailable = Boolean(
       integration.canUpdate && integration.installedVersion && latest
       && compareVersions(latest, integration.installedVersion) > 0,
@@ -307,11 +321,13 @@ function runPackageCommand(command, args, { spawnFn = execFileSync, cwd } = {}) 
 export async function installIntegration(name, opts = {}) {
   if (!TARGETS[name]) throw new Error(`Unknown integration ${JSON.stringify(name)}.`);
   const { runInstall } = await import("./install.mjs");
-  const { env, cwd, ...installOpts } = opts;
+  const { env = process.env, cwd, ...installOpts } = opts;
   return runInstall(TARGETS[name].installTarget, {
     ...installOpts,
-    channel: installOpts.channel ?? resolveUpdateChannel({ env: env ?? process.env }),
-    home: installOpts.home ?? homedir(),
+    env,
+    cwd,
+    channel: installOpts.channel ?? resolveUpdateChannel({ env }),
+    home: installOpts.home ?? env.HOME ?? env.USERPROFILE ?? homedir(),
   });
 }
 
@@ -346,7 +362,12 @@ export async function updateIntegration(name, opts = {}) {
     }
   }
   await installIntegration(name, { ...opts, channel });
-  return { updated: true, id: name, channel, fromVersion: integration.installedVersion };
+  const after = inspectIntegration(name, opts);
+  if (integration.installedVersion && after.installedVersion
+    && compareVersions(after.installedVersion, integration.installedVersion) <= 0) {
+    throw new Error(`${name} update did not change the installed version (still v${after.installedVersion}); the package manager may have used stale registry metadata. Try again in a few minutes.`);
+  }
+  return { updated: true, id: name, channel, fromVersion: integration.installedVersion, toVersion: after.installedVersion ?? null };
 }
 
 export async function uninstallIntegration(name, { env = process.env, cwd = process.cwd(), spawnFn = execFileSync } = {}) {
