@@ -1,13 +1,23 @@
 // Wire protocol: tool normalization, the instruction header every frontend
 // sends, prompt assembly, structured-output validation, and repair text.
 // Pure functions only; transport and session state live elsewhere in core.
-import { fitPrompt, parseJsonOutput, serializeMessages, toolDefinitionsForPrompt } from "./prompt.mjs";
+import {
+  applyOverflow,
+  DEFAULT_OVERFLOW_KEEP_RECENT_CHARS,
+  DEFAULT_OVERFLOW_PREVIEW_HEAD_CHARS,
+  DEFAULT_OVERFLOW_PREVIEW_TAIL_CHARS,
+  DEFAULT_OVERFLOW_THRESHOLD_CHARS,
+  fitPrompt,
+  parseJsonOutput,
+  serializeMessageBlocks,
+  toolDefinitionsForPrompt,
+} from "./prompt.mjs";
 import { validateSchema } from "./schema.mjs";
 import { MuseReplyError } from "./errors.mjs";
 
 export const MAX_REPAIRS = 2;
 export const MAX_BATCH = 8;
-export const DEFAULT_MAX_PROMPT_CHARS = 180_000;
+export const DEFAULT_MAX_PROMPT_CHARS = 650_000;
 
 /** Remove Muse UI widget placeholders. They only render inside Muse's own
  *  client; through the API they leak as raw [[hatch_widget:...]] text and
@@ -111,21 +121,54 @@ export function protocolHeader({ tools, toolChoice, responseFormat, parallel }) 
   return lines.join("\n");
 }
 
-export function buildPrompt({ messages, tools, toolChoice, responseFormat, parallel, update = false, maxChars = DEFAULT_MAX_PROMPT_CHARS }) {
-  const { transcript, attachments } = serializeMessages(messages);
+export function buildPrompt({
+  messages,
+  tools,
+  toolChoice,
+  responseFormat,
+  parallel,
+  update = false,
+  maxChars = DEFAULT_MAX_PROMPT_CHARS,
+  overflowThresholdChars = DEFAULT_OVERFLOW_THRESHOLD_CHARS,
+  overflowKeepRecentChars = DEFAULT_OVERFLOW_KEEP_RECENT_CHARS,
+  overflowPreviewHeadChars = DEFAULT_OVERFLOW_PREVIEW_HEAD_CHARS,
+  overflowPreviewTailChars = DEFAULT_OVERFLOW_PREVIEW_TAIL_CHARS,
+}) {
+  const { blocks, attachments } = serializeMessageBlocks(messages);
   const baseHeader = protocolHeader({ tools, toolChoice, responseFormat, parallel });
   const header = update
       ? `${baseHeader}\n\n[CONVERSATION UPDATE]\nContinue the same conversation; these are the new messages since the previous turn:`
       : `${baseHeader}\n\n[CONVERSATION]`;
-  const body = fitPrompt(transcript, Math.max(4_000, maxChars - header.length - 120));
+  const overflow = applyOverflow({
+    blocks,
+    attachments,
+    headerLength: header.length,
+    threshold: overflowThresholdChars,
+    keepRecentChars: overflowKeepRecentChars,
+    previewHeadChars: overflowPreviewHeadChars,
+    previewTailChars: overflowPreviewTailChars,
+  });
+  let body = overflow.transcript;
+  if (header.length + 1 + body.length > maxChars) {
+    body = fitPrompt(body, Math.max(4_000, maxChars - header.length - 120));
+  }
   return {
     prompt: `${header}\n${body}`,
-    attachments,
+    attachments: overflow.attachments,
     // Uncapped header + transcript size. Usage reporting needs the real
     // client context size, not the truncated prompt actually sent:
     // deriving it from the capped prompt froze client context meters
     // (and compaction triggers) once history passed maxChars.
-    contextChars: header.length + 1 + transcript.length,
+    contextChars: header.length + 1 + overflow.originalChars,
+    overflowed: overflow.overflowed,
+    ...(overflow.overflowed ? {
+      overflow: {
+        originalChars: overflow.originalChars,
+        inlineChars: overflow.inlineChars,
+        archivedChars: overflow.archivedChars,
+        attachmentNames: overflow.attachmentNames,
+      },
+    } : {}),
   };
 }
 

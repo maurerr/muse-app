@@ -7,6 +7,10 @@ import {
 } from "./attachments.mjs";
 
 const DEFAULT_TOOL_RESULT_CAP = 60_000;
+export const DEFAULT_OVERFLOW_THRESHOLD_CHARS = 350_000;
+export const DEFAULT_OVERFLOW_KEEP_RECENT_CHARS = 120_000;
+export const DEFAULT_OVERFLOW_PREVIEW_HEAD_CHARS = 4_000;
+export const DEFAULT_OVERFLOW_PREVIEW_TAIL_CHARS = 8_000;
 
 export function contentText(content) {
   if (typeof content === "string") return content;
@@ -160,11 +164,22 @@ function clip(text, cap) {
   return `${text.slice(0, head)}\n[truncated: showing ${head} of ${text.length} chars at start, plus last ${tail} chars — send less or split the request]\n${text.slice(text.length - tail)}`;
 }
 
+function renderBlock(block) {
+  return block.label ? `${block.label}\n${block.body}` : block.body;
+}
+
+function addTextAttachment(attachments, filename, text) {
+  const data = Buffer.from(String(text ?? ""), "utf8").toString("base64");
+  addAttachment(attachments, { mime: "text/plain", data, filename });
+  return attachments[attachments.length - 1];
+}
+
 /**
- * Serialize OpenAI chat messages into a single Muse prompt transcript.
- * Returns the transcript text and any inline images to attach to the chat message.
+ * Serialize OpenAI chat messages into structured transcript blocks and
+ * inline attachments. The blocks keep their role boundaries so long-history
+ * overflow can archive older blocks without re-parsing the transcript.
  */
-export function serializeMessages(messages, { toolResultCap = DEFAULT_TOOL_RESULT_CAP } = {}) {
+export function serializeMessageBlocks(messages, { toolResultCap = DEFAULT_TOOL_RESULT_CAP } = {}) {
   if (!Array.isArray(messages) || messages.length === 0) throw new Error("messages must be a non-empty array");
   const attachments = [];
   const callNames = new Map();
@@ -174,10 +189,10 @@ export function serializeMessages(messages, { toolResultCap = DEFAULT_TOOL_RESUL
     const role = message.role;
     if (role === "system" || role === "developer") {
       const text = contentText(message.content) || extractContentParts(message.content, []);
-      if (text) blocks.push(`[SYSTEM INSTRUCTIONS]\n${text}`);
+      if (text) blocks.push({ role: "system", label: "[SYSTEM INSTRUCTIONS]", body: text });
     } else if (role === "user") {
       const text = extractContentParts(message.content, attachments);
-      blocks.push(`[USER]\n${text}`);
+      blocks.push({ role: "user", label: "[USER]", body: text });
     } else if (role === "assistant") {
       const text = typeof message.content === "string" ? message.content : contentText(message.content);
       const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
@@ -199,11 +214,11 @@ export function serializeMessages(messages, { toolResultCap = DEFAULT_TOOL_RESUL
           : { type: "tool_calls", calls: normalized };
         pieces.push(JSON.stringify(envelope));
       }
-      if (pieces.length) blocks.push(`[ASSISTANT]\n${pieces.join("\n")}`);
+      if (pieces.length) blocks.push({ role: "assistant", label: "[ASSISTANT]", body: pieces.join("\n") });
     } else if (role === "tool" || role === "function") {
       const name = message.name || callNames.get(message.tool_call_id) || message.tool_call_id || "tool";
       const text = typeof message.content === "string" ? message.content : extractContentParts(message.content, attachments);
-      blocks.push(`[TOOL_RESULT ${name}]\n${clip(text, toolResultCap)}`);
+      blocks.push({ role: "tool", label: `[TOOL_RESULT ${name}]`, body: clip(text, toolResultCap) });
     }
   }
   if (!blocks.length) throw new Error("messages contained no supported content");
@@ -213,9 +228,139 @@ export function serializeMessages(messages, { toolResultCap = DEFAULT_TOOL_RESUL
   let kept = attachments;
   if (attachments.length > MAX_ATTACHMENTS) {
     kept = attachments.slice(-MAX_ATTACHMENTS);
-    blocks.unshift(`[muse-app: ${attachments.length - MAX_ATTACHMENTS} older attachment(s) omitted; only the most recent ${MAX_ATTACHMENTS} are attached]`);
+    blocks.unshift({
+      role: "system", label: "",
+      body: `[muse-app: ${attachments.length - MAX_ATTACHMENTS} older attachment(s) omitted; only the most recent ${MAX_ATTACHMENTS} are attached]`,
+    });
   }
-  return { transcript: blocks.join("\n\n"), attachments: kept };
+  return { blocks, attachments: kept };
+}
+
+/**
+ * Serialize OpenAI chat messages into a single Muse prompt transcript.
+ * Returns the transcript text and any inline images to attach to the chat message.
+ */
+export function serializeMessages(messages, options = {}) {
+  const { blocks, attachments } = serializeMessageBlocks(messages, options);
+  return { transcript: blocks.map(renderBlock).join("\n\n"), attachments };
+}
+
+function previewBlock(block, filename, headChars, tailChars) {
+  const body = String(block.body ?? "");
+  const head = body.slice(0, headChars);
+  const tail = tailChars > 0 ? body.slice(-tailChars) : "";
+  const omitted = Math.max(0, body.length - head.length - tail.length);
+  return {
+    ...block,
+    body: `[Full content attached as \`${filename}\` (${body.length} chars). Read the attachment for the complete text.]\n\n[PREVIEW START]\n${head}\n[... ${omitted} chars omitted; see ${filename} ...]\n${tail}\n[PREVIEW END]`,
+  };
+}
+
+/**
+ * Offload older turns (or an oversized latest turn) to plain-text attachments
+ * when the prompt exceeds the configured threshold. Pure function: returns the
+ * shortened inline transcript plus the attachments and metadata.
+ */
+export function applyOverflow({
+  blocks = [],
+  attachments = [],
+  headerLength = 0,
+  threshold = DEFAULT_OVERFLOW_THRESHOLD_CHARS,
+  keepRecentChars = DEFAULT_OVERFLOW_KEEP_RECENT_CHARS,
+  previewHeadChars = DEFAULT_OVERFLOW_PREVIEW_HEAD_CHARS,
+  previewTailChars = DEFAULT_OVERFLOW_PREVIEW_TAIL_CHARS,
+} = {}) {
+  const originalTranscript = blocks.map(renderBlock).join("\n\n");
+  const base = {
+    overflowed: false,
+    transcript: originalTranscript,
+    attachments,
+    originalChars: originalTranscript.length,
+    inlineChars: originalTranscript.length,
+    archivedChars: 0,
+    attachmentNames: [],
+  };
+  if (!(threshold > 0) || !blocks.length) return base;
+  if (headerLength + 1 + originalTranscript.length <= threshold) return base;
+  const systemBlocks = blocks.filter((block) => block.role === "system");
+  const restBlocks = blocks.filter((block) => block.role !== "system");
+  if (!restBlocks.length) return base;
+
+  const systemText = systemBlocks.map(renderBlock).join("\n\n");
+  let keepBudget = Math.max(1, Math.min(keepRecentChars, Math.floor(threshold / 2)));
+  const overhead = headerLength + systemText.length;
+  if (overhead + keepBudget > threshold) keepBudget = Math.max(1, threshold - overhead);
+  const perTurnCap = Math.max(1, keepBudget);
+
+  const lastBlock = restBlocks[restBlocks.length - 1];
+  let lastInline = lastBlock;
+  let lastAttachmentName = null;
+  if (renderBlock(lastBlock).length > perTurnCap
+    && lastBlock.body.length > previewHeadChars + previewTailChars) {
+    lastAttachmentName = restBlocks.length === 1 ? "prompt_context.txt" : "latest_turn.txt";
+    lastInline = previewBlock(lastBlock, lastAttachmentName, previewHeadChars, previewTailChars);
+  }
+
+  let splitIndex = restBlocks.length - 1;
+  let keptChars = renderBlock(lastInline).length;
+  while (splitIndex > 0) {
+    const candidate = restBlocks[splitIndex - 1];
+    const candidateLen = renderBlock(candidate).length;
+    if (candidateLen > perTurnCap || keptChars + candidateLen > keepBudget) break;
+    splitIndex--;
+    keptChars += candidateLen;
+  }
+  const older = restBlocks.slice(0, splitIndex);
+  const recent = [...restBlocks.slice(splitIndex, -1), lastInline];
+  if (!older.length && !lastAttachmentName) return base;
+
+  const overflowAttachments = [];
+  let historyChars = 0;
+  if (older.length) {
+    const historyText = older.map(renderBlock).join("\n\n");
+    historyChars = historyText.length;
+    addTextAttachment(overflowAttachments, "conversation_history.txt", historyText);
+  }
+  if (lastAttachmentName) {
+    addTextAttachment(overflowAttachments, lastAttachmentName, renderBlock(lastBlock));
+  }
+
+  let combined = [...overflowAttachments, ...attachments];
+  let omittedNote = "";
+  if (combined.length > MAX_ATTACHMENTS) {
+    const room = Math.max(0, MAX_ATTACHMENTS - overflowAttachments.length);
+    const keptExisting = room > 0 ? attachments.slice(-room) : [];
+    const omitted = attachments.length - keptExisting.length;
+    if (omitted > 0) {
+      omittedNote = `[muse-app: ${omitted} older attachment(s) omitted; only the most recent ${MAX_ATTACHMENTS} are attached]`;
+    }
+    combined = [...overflowAttachments, ...keptExisting];
+  }
+
+  const notes = [];
+  if (older.length) {
+    notes.push(`[Earlier conversation attached as \`conversation_history.txt\` (${older.length} earlier message(s), ~${Math.max(1, Math.round(historyChars / 1024))} KB). Older history was moved out of the chat input; inspect \`conversation_history.txt\` whenever you need earlier facts, paths, decisions, or tool results.]`);
+  }
+  if (lastAttachmentName) {
+    notes.push(`[Latest turn attached as \`${lastAttachmentName}\`. Inspect \`${lastAttachmentName}\` whenever you need the complete text; the inline copy is only a preview.]`);
+  }
+  if (omittedNote) notes.push(omittedNote);
+
+  const inlineTranscript = [
+    ...systemBlocks.map(renderBlock),
+    notes.join("\n"),
+    ...recent.map(renderBlock),
+  ].filter(Boolean).join("\n\n");
+
+  return {
+    overflowed: true,
+    transcript: inlineTranscript,
+    attachments: combined,
+    originalChars: originalTranscript.length,
+    inlineChars: inlineTranscript.length,
+    archivedChars: historyChars + (lastAttachmentName ? renderBlock(lastBlock).length : 0),
+    attachmentNames: overflowAttachments.map((attachment) => attachment.filename),
+  };
 }
 
 export function fitPrompt(transcript, cap) {

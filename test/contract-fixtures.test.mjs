@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { parseReply, protocolSignal } from "../src/core/reply.mjs";
 import { serializeMessages } from "../src/core/prompt.mjs";
+import { buildPrompt } from "../src/core/protocol.mjs";
 
 function loadFixture(name) {
   return JSON.parse(readFileSync(new URL(`../fixtures/contract/${name}`, import.meta.url), "utf8"));
@@ -47,5 +48,36 @@ for (const c of promptFixture.cases) {
         assert.equal(attachments[i][key], value, `attachments[${i}].${key}`);
       }
     });
+  });
+}
+
+const overflowFixture = loadFixture("overflow-cases.json");
+for (const c of overflowFixture.cases) {
+  test(`contract/overflow: ${c.name}`, () => {
+    const out = buildPrompt({
+      tools: [],
+      toolChoice: "auto",
+      messages: c.messages,
+      ...(c.options ?? {}),
+    });
+    assert.equal(Boolean(out.overflowed), c.expect.overflowed);
+    assert.deepEqual(out.attachments.map((attachment) => attachment.filename), c.expect.attachmentNames);
+    for (const needle of c.expect.promptIncludes ?? []) {
+      assert.ok(out.prompt.includes(needle), `prompt must include ${JSON.stringify(needle)}`);
+    }
+    for (const needle of c.expect.promptExcludes ?? []) {
+      assert.ok(!out.prompt.includes(needle), `prompt must not include ${JSON.stringify(needle)}`);
+    }
+    const byName = new Map(out.attachments.map((attachment) => [
+      attachment.filename,
+      Buffer.from(attachment.data_base64, "base64").toString("utf8"),
+    ]));
+    for (const [filename, needles] of Object.entries(c.expect.attachmentIncludes ?? {})) {
+      const text = byName.get(filename);
+      assert.ok(text !== undefined, `missing attachment ${filename}`);
+      for (const needle of needles) {
+        assert.ok(text.includes(needle), `${filename} must include ${JSON.stringify(needle)}`);
+      }
+    }
   });
 }

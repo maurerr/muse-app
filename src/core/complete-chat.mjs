@@ -6,7 +6,7 @@ import { newId } from "./prompt.mjs";
 import { isMuseSoftRefusalPrefix, museSoftRefusalText, parseReply, protocolSignal } from "./reply.mjs";
 import { sleep, startReplyWait } from "./link.mjs";
 import { MuseReplyError } from "./errors.mjs";
-import { buildPrompt, MAX_BATCH, MAX_REPAIRS, normalizeToolChoice, normalizeTools, protocolHeader, repairInstruction, streamableText, stripHatchWidgets, validateStructured } from "./protocol.mjs";
+import { buildPrompt, DEFAULT_MAX_PROMPT_CHARS, MAX_BATCH, MAX_REPAIRS, normalizeToolChoice, normalizeTools, protocolHeader, repairInstruction, streamableText, stripHatchWidgets, validateStructured } from "./protocol.mjs";
 
 const estimateTokens = (text) => Math.ceil(String(text ?? "").length / 4);
 // Bounded automatic retry when Muse returns its canned failure sentence.
@@ -131,6 +131,22 @@ export async function completeChat(options) {
   let cacheHit = null;
   let pendingEvictions = [];
   let pendingEvictedEntries = [];
+  const promptOptions = {
+    maxChars: options.maxPromptChars ?? DEFAULT_MAX_PROMPT_CHARS,
+    overflowThresholdChars: options.overflowThresholdChars,
+    overflowKeepRecentChars: options.overflowKeepRecentChars,
+    overflowPreviewHeadChars: options.overflowPreviewHeadChars,
+    overflowPreviewTailChars: options.overflowPreviewTailChars,
+  };
+  const fullPrompt = buildPrompt({
+    messages: rawMessages,
+    tools,
+    toolChoice,
+    responseFormat: effectiveFormat,
+    parallel,
+    ...promptOptions,
+  });
+  let staleOverflowEntry = null;
   // Explicit client session affinity (x-session-id / metadata.session_id),
   // Session affinity: pin the main tool conversation to one Muse side chat.
   // No-tool auxiliary calls never pin, so titles/memory/evaluation cannot
@@ -145,6 +161,13 @@ export async function completeChat(options) {
       const pinned = options.threadCache.findBySessionKey(sessionKey);
       if (pinned) cacheHit = { ...pinned, resync: true };
     }
+  }
+  // Overflow prompts carry archived history in attachments, so they cannot
+  // be sent as a delta update into an old side chat. Keep the old cached
+  // chat until this turn succeeds, then evict and delete it.
+  if (fullPrompt.overflowed && cacheHit) {
+    staleOverflowEntry = cacheHit;
+    cacheHit = null;
   }
   // Account affinity: a cached side chat lives on one account, so route
   // back to its owner. If that account is unavailable the resolver may
@@ -179,10 +202,11 @@ export async function completeChat(options) {
   // successful turn, so a failed rotation loses nothing.
   const rotating = Boolean(cacheHit?.resync);
   if (rotating) cacheHit = null;
-  const fullPrompt = buildPrompt({ messages: rawMessages, tools, toolChoice, responseFormat: effectiveFormat, parallel, maxChars: options.maxPromptChars ?? 180_000 });
-  const deltaMessages = cacheHit && !cacheHit.resync && rawMessages.length > cacheHit.messagesCount ? rawMessages.slice(cacheHit.messagesCount) : null;
+  const deltaMessages = !fullPrompt.overflowed && cacheHit && !cacheHit.resync && rawMessages.length > cacheHit.messagesCount
+    ? rawMessages.slice(cacheHit.messagesCount)
+    : null;
   const promptData = deltaMessages
-    ? buildPrompt({ messages: deltaMessages, tools, toolChoice, responseFormat: effectiveFormat, parallel, update: true, maxChars: options.maxPromptChars ?? 180_000 })
+    ? buildPrompt({ messages: deltaMessages, tools, toolChoice, responseFormat: effectiveFormat, parallel, update: true, ...promptOptions })
     : fullPrompt;
   let { prompt, attachments } = promptData;
   const inlineMax = options.inlineFileMaxBytes ?? DEFAULT_INLINE_ATTACHMENT_BYTES;
@@ -413,6 +437,11 @@ export async function completeChat(options) {
   // no-tool call. A prefix-cache hit is a real continuation, never ephemeral.
   const oneshotTtlMs = options.oneshotTtlMs ?? 60_000;
   const ephemeral = !tools.length && !cacheHit && (oneshotTtlMs <= 0 || Boolean(effectiveFormat));
+  if (options.threadCache && staleOverflowEntry) {
+    options.threadCache.remove?.(staleOverflowEntry.sessionId);
+    pendingEvictions = [...pendingEvictions, staleOverflowEntry.sessionId];
+    pendingEvictedEntries = [...pendingEvictedEntries, staleOverflowEntry];
+  }
   if (options.threadCache && !ephemeral) {
     const remembered = options.threadCache.remember({
       sessionId,
@@ -469,6 +498,8 @@ export async function completeChat(options) {
     repairs,
     cached: Boolean(cacheHit),
     ephemeral,
+    overflowed: Boolean(fullPrompt.overflowed),
+    ...(fullPrompt.overflowed ? { overflow: fullPrompt.overflow } : {}),
     evictedSessions: [...new Set(pendingEvictions)],
     evictedEntries: pendingEvictedEntries,
     gateway,

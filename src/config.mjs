@@ -99,7 +99,9 @@ export function shouldDeleteThreads() {
 export function coreEnvOptions() {
   return {
     timeoutMs: configNum("replyTimeoutSeconds", 240) * 1000,
-    maxPromptChars: configNum("maxPromptChars", 180_000),
+    maxPromptChars: configNum("maxPromptChars", 650_000),
+    overflowThresholdChars: configNum("overflowThresholdChars", 350_000),
+    overflowKeepRecentChars: configNum("overflowKeepRecentChars", 120_000),
     inlineFileMaxBytes: configNum("inlineFileMaxBytes", 9 * 1024 * 1024),
     statusDelayMs: configNum("statusDelayMs", 2_500),
     oneshotTtlMs: configNum("oneshotTtlMs", 60_000),
