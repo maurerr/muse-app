@@ -53,6 +53,12 @@ The defining constraint: chats must not accumulate on Muse web.
 - The session manager (`src/core/session-manager.mjs`) owns
   open/pin/reattach, TTL sweep, exact-turn restore, and compaction
   rotation.
+- Long-context overflow (`applyOverflow` in `src/core/prompt.mjs`) moves
+  older transcript blocks into plain-text attachments
+  (`conversation_history.txt`, or `latest_turn.txt` / `prompt_context.txt`
+  for an oversized latest block) with a bounded inline preview. Overflow
+  turns always use a fresh side chat and evict the previous cached chat
+  after success, so archived history is never mixed into a delta update.
 
 ## Protocol
 
@@ -71,7 +77,8 @@ classified and validated before emission.
   progress shows only when a turn runs long and can be disabled.
 - Shared behaviour is pinned by contract fixtures in
   `fixtures/contract/*.json`, run by every frontend's tests. Change
-  protocol behaviour there first.
+  protocol behaviour there first. Long-context overflow has its own shared
+  cases in `fixtures/contract/overflow-cases.json`.
 - Declared model limits: 1,048,576 context tokens, 131,072 output
   tokens, until real-user feedback justifies changing them.
 

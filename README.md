@@ -143,6 +143,14 @@ context:
   account, so cache hits route back to it. If that account is unavailable or
   the chat was deleted outside muse-app, the full context is replayed into a
   fresh chat instead of failing the turn.
+- **Long-context overflow.** Past `overflowThresholdChars` (default 350,000
+  characters), older turns are attached as `conversation_history.txt` and
+  recent turns stay inline up to `overflowKeepRecentChars` (default 120,000).
+  An oversized latest turn or tool result is attached as `prompt_context.txt`
+  or `latest_turn.txt` with a bounded head/tail preview inline. Overflow sends
+  to a fresh side chat and deletes the old cached chat after success. Set
+  `overflowThresholdChars` to 0 to disable overflow; `maxPromptChars` (default
+  650,000) remains a hard safety cap with an explicit truncation marker.
 - **Recognizable titles.** Cached chats are titled
   `<client> session: <DB session id>` in Muse, so dashboard activity matches
   the Muse chat list.
@@ -398,7 +406,9 @@ Connect page, or see the Uninstall section in its guide above. Removing
 - Sampling parameters (`temperature`, `top_p`, `max_tokens`) are ignored.
 - Token usage is estimated from character counts, not reported by Muse. On a
   cached turn `prompt_tokens` counts only the new delta sent to Muse; the
-  history already in the side chat is reported as `cached_tokens`.
+  history already in the side chat is reported as `cached_tokens`. Overflow
+  attachments are counted with the normal attachment estimate (file text is
+  capped per attachment), while reported context size stays uncapped.
 - Responses `previous_response_id` state is in-memory only and resets when
   the server restarts. Thread-cache state persists in SQLite.
 - This uses an unofficial internal protocol and may break if Muse changes
