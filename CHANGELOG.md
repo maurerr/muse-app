@@ -4,6 +4,13 @@ All notable changes to muse-app are listed here, newest first. The admin
 dashboard shows the entries between your previous version and the new one
 after a successful update.
 
+## 0.19.1 — 2026-12-28
+
+### Fixes
+
+- Dashboard agent updates now force package managers to refresh registry metadata and verify the installed version actually changed. A stale npm cache can no longer make a Pi update fail or silently reinstall the old version.
+- Antigravity update detection now compares the installed bundle against the newest version known from the running gateway and checked channels, so dev-first releases show the update before the `latest` tag moves.
+
 ## 0.19.0 — 2026-12-28
 
 ### Features
