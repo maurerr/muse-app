@@ -461,10 +461,6 @@ newer dev build is installed before promotion and you want stable immediately,
 reinstall from `latest` explicitly: `npm install -g muse-app@latest`. That can
 be a downgrade; `muse-app update` never downgrades on its own.
 
-## Acknowledgements
-
-- Inspired by [gemini-app2api](https://github.com/ShawTim/gemini-app2api), which showed the app-to-API gateway pattern for coding agents.
-
 ## Contributing
 
 Contributions welcome:
