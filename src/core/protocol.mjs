@@ -10,7 +10,6 @@ import {
   fitPrompt,
   parseJsonOutput,
   serializeMessageBlocks,
-  toolDefinitionsForPrompt,
 } from "./prompt.mjs";
 import { validateSchema } from "./schema.mjs";
 import { MuseReplyError } from "./errors.mjs";
@@ -79,6 +78,97 @@ export function normalizeToolChoice(toolChoice, tools) {
   throw new MuseReplyError("tool_choice must be auto, none, required, or a function choice naming a declared tool", { code: "invalid_request", status: 400 });
 }
 
+const IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$-]*$/;
+const literal = (value) => JSON.stringify(value);
+
+function formatSchemaType(schema, depth = 0) {
+  if (schema === true || schema === undefined || schema === null) return "any";
+  if (schema === false) return "never";
+  if (typeof schema !== "object" || depth > 5) return "any";
+  if (schema.const !== undefined) return literal(schema.const);
+  if (Array.isArray(schema.enum)) return schema.enum.map(literal).join("|");
+  if (Array.isArray(schema.anyOf)) return schema.anyOf.map((sub) => formatSchemaType(sub, depth + 1)).filter((v, i, all) => all.indexOf(v) === i).join("|");
+  if (Array.isArray(schema.oneOf)) return schema.oneOf.map((sub) => formatSchemaType(sub, depth + 1)).filter((v, i, all) => all.indexOf(v) === i).join("|");
+  if (Array.isArray(schema.type)) return schema.type.map((type) => formatSchemaType({ ...schema, type }, depth + 1)).filter((v, i, all) => all.indexOf(v) === i).join("|");
+  let type = schema.type;
+  if (!type) {
+    if (schema.properties || schema.additionalProperties !== undefined) type = "object";
+    else if (schema.items !== undefined) type = "array";
+    else return "any";
+  }
+  if (type === "object") {
+    const entries = Object.entries(schema.properties && typeof schema.properties === "object" ? schema.properties : {});
+    if (!entries.length) return "object";
+    if (depth >= 3) return "{...}";
+    const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+    const fields = entries.map(([key, sub]) => `${IDENTIFIER_RE.test(key) ? key : literal(key)}${required.has(key) ? "" : "?"}: ${formatSchemaType(sub, depth + 1)}`);
+    return `{${fields.join(", ")}}`;
+  }
+  if (type === "array") {
+    const item = Array.isArray(schema.items) ? "any" : formatSchemaType(schema.items, depth + 1);
+    return /[|]/.test(item) ? `(${item})[]` : `${item}[]`;
+  }
+  return String(type);
+}
+
+function formatSchemaConstraints(schema) {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return "";
+  const parts = [];
+  if (schema.minimum !== undefined && schema.maximum !== undefined) parts.push(`${schema.minimum}..${schema.maximum}`);
+  else if (schema.minimum !== undefined) parts.push(`>=${schema.minimum}`);
+  else if (schema.maximum !== undefined) parts.push(`<=${schema.maximum}`);
+  if (schema.exclusiveMinimum !== undefined) parts.push(`>${schema.exclusiveMinimum}`);
+  if (schema.exclusiveMaximum !== undefined) parts.push(`<${schema.exclusiveMaximum}`);
+  if (schema.minLength !== undefined || schema.maxLength !== undefined) {
+    parts.push(`len ${schema.minLength ?? 0}..${schema.maxLength ?? ""}`);
+  }
+  if (schema.minItems !== undefined || schema.maxItems !== undefined) {
+    parts.push(`${schema.minItems ?? 0}..${schema.maxItems ?? ""} items`);
+  }
+  if (typeof schema.pattern === "string" && schema.pattern.length <= 80) parts.push(`pattern /${schema.pattern}/`);
+  return parts.length ? `(${parts.join(", ")})` : "";
+}
+
+function formatParam(name, schema, required, depth = 0) {
+  const key = IDENTIFIER_RE.test(name) ? name : literal(name);
+  const type = `${formatSchemaType(schema, depth)}${formatSchemaConstraints(schema)}`;
+  return `${key}${required ? "" : "?"}: ${type}`;
+}
+
+function formatParamDescriptions(schema, prefix = "", depth = 0, out = []) {
+  if (!schema || typeof schema !== "object" || depth > 2) return out;
+  const props = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+  for (const [key, sub] of Object.entries(props)) {
+    if (!sub || typeof sub !== "object") continue;
+    const name = IDENTIFIER_RE.test(key) ? key : literal(key);
+    const path = prefix ? `${prefix}.${name}` : name;
+    if (typeof sub.description === "string" && sub.description.trim()) {
+      out.push(`${path}: ${sub.description.replace(/\s+/g, " ").trim()}`);
+    }
+    formatParamDescriptions(sub, path, depth + 1, out);
+    if (sub.items && typeof sub.items === "object") formatParamDescriptions(sub.items, `${path}[]`, depth + 1, out);
+  }
+  return out;
+}
+
+/** Render tool definitions as compact signatures for the prompt header.
+ * Full JSON Schemas stay available for argument validation. */
+export function formatToolDefinitions(tools) {
+  const lines = [];
+  for (const tool of tools ?? []) {
+    const fn = tool?.function ?? tool;
+    if (!fn || typeof fn.name !== "string" || !fn.name) continue;
+    const schema = fn.parameters && typeof fn.parameters === "object" ? fn.parameters : { type: "object", properties: {} };
+    const props = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+    const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+    const params = Object.entries(props).map(([key, sub]) => formatParam(key, sub, required.has(key)));
+    const description = typeof fn.description === "string" ? fn.description.replace(/\s+/g, " ").trim() : "";
+    lines.push(`- ${fn.name}(${params.join(", ")})${description ? ` — ${description}` : ""}`);
+    for (const note of formatParamDescriptions(schema)) lines.push(`  ${note}`);
+  }
+  return lines.join("\n");
+}
+
 export function protocolHeader({ tools, toolChoice, responseFormat, parallel }) {
   const lines = [
     "[API WRAPPER INSTRUCTIONS]",
@@ -95,14 +185,14 @@ export function protocolHeader({ tools, toolChoice, responseFormat, parallel }) 
       '{"type":"final","text":"<answer for the user>"}',
       '{"type":"tool_call","name":"<tool>","arguments":{...}}',
       '{"type":"tool_calls","calls":[{"name":"<tool>","arguments":{...}}, ...]}',
-      `Use at most ${MAX_BATCH} calls in one tool_calls batch. Only call tools listed below. Arguments must validate against the tool JSON Schema.`,
+      `Use at most ${MAX_BATCH} calls in one tool_calls batch. Only call tools listed below. Arguments must match the tool signatures below; do not add undeclared arguments or properties.`,
       "Batch only independent read-only calls whose results do not affect each other. Send any call that writes, edits, deletes, sends, or otherwise changes state as a single tool_call, never in a batch.",
       "Use final when no tool call is needed.",
     );
     if (toolChoice === "required") lines.push("You MUST call at least one tool in this reply.");
     if (toolChoice && typeof toolChoice === "object") lines.push(`You MUST call the tool ${JSON.stringify(toolChoice.function?.name)} in this reply.`);
     if (parallel === false) lines.push("Parallel tool calls are disabled: return at most one tool call.");
-    lines.push("Available tools (JSON):", JSON.stringify(toolDefinitionsForPrompt(tools)));
+    lines.push("Available tools (compact signatures):", formatToolDefinitions(tools));
   } else if (responseFormat) {
     lines.push(
       "",

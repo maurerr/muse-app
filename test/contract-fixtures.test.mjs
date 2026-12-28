@@ -6,8 +6,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { parseReply, protocolSignal } from "../src/core/reply.mjs";
-import { serializeMessages } from "../src/core/prompt.mjs";
-import { buildPrompt } from "../src/core/protocol.mjs";
+import { serializeMessages, toolDefinitionsForPrompt } from "../src/core/prompt.mjs";
+import { buildPrompt, formatToolDefinitions, protocolHeader } from "../src/core/protocol.mjs";
 
 function loadFixture(name) {
   return JSON.parse(readFileSync(new URL(`../fixtures/contract/${name}`, import.meta.url), "utf8"));
@@ -78,6 +78,30 @@ for (const c of overflowFixture.cases) {
       for (const needle of needles) {
         assert.ok(text.includes(needle), `${filename} must include ${JSON.stringify(needle)}`);
       }
+    }
+  });
+}
+
+const toolHeaderFixture = loadFixture("tool-header-cases.json");
+for (const c of toolHeaderFixture.cases) {
+  test(`contract/tool-header: ${c.name}`, () => {
+    const header = protocolHeader({
+      tools: c.tools,
+      toolChoice: c.toolChoice ?? "auto",
+      responseFormat: undefined,
+      parallel: c.parallel ?? true,
+    });
+    for (const needle of c.expect.headerIncludes ?? []) {
+      assert.ok(header.includes(needle), `header must include ${JSON.stringify(needle)}\n${header}`);
+    }
+    for (const needle of c.expect.headerExcludes ?? []) {
+      assert.ok(!header.includes(needle), `header must not include ${JSON.stringify(needle)}\n${header}`);
+    }
+    if (c.expect.compactRatioMax !== undefined) {
+      const json = JSON.stringify(toolDefinitionsForPrompt(c.tools));
+      const compact = formatToolDefinitions(c.tools);
+      assert.ok(compact.length < json.length * c.expect.compactRatioMax,
+        `compact tool definitions (${compact.length} chars) should be at most ${c.expect.compactRatioMax}x JSON (${json.length} chars)`);
     }
   });
 }
