@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.20.0 — 2026-12-28
+
+### Features
+
+- Tool definitions are rendered in the prompt as compact signatures with required/optional markers, enums, ranges, nested types, and parameter notes; full JSON Schemas still validate arguments locally, so large tool sets use far fewer prompt bytes.
+- Tool replies are salvaged from fenced JSON (including rendered language labels), bare `{name, arguments}` payloads, inline-code `tool_calls` wrappers, XML `<tool_call>` blocks, and JSON-string arguments. Schema validation and bounded repair still apply, and malformed envelopes never leak as plain text.
+- Deferred tool calls now route through a single compatible dispatcher tool (for example `tool_call` with a `calls` schema) when the model names an unlisted tool directly. Unknown-tool batches remain barriers, and ambiguous or incompatible dispatchers keep the existing validation error.
+- Account cooldowns are now type-aware: rejected logins wait for revalidation, quota exhaustion waits for the reset or about an hour, and transient timeouts or network errors retry immediately. Runtime turn failures feed back into the pool, and successful turns clear the cooldown.
+
+### Docs
+
+- Documented compact tool signatures, reply salvage and dispatcher fallback, and type-aware account cooldowns.
+
 All notable changes to muse-app are listed here, newest first. The admin
 dashboard shows the entries between your previous version and the new one
 after a successful update.
