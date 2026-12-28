@@ -52,13 +52,21 @@ function isShortPreamble(prefix) {
   return true;
 }
 
+function stripTrailingLanguageLabel(prefix) {
+  const trimmed = String(prefix ?? "").replace(/\s+$/, "");
+  const match = /(?:^|\n)[ \t]*(?:json|jsonc|xml)[ \t]*$/i.exec(trimmed);
+  if (!match) return prefix;
+  return trimmed.slice(0, match.index);
+}
+
 function extractFence(text) {
   const trimmed = String(text ?? "").trim();
   if (!trimmed) return null;
-  const match = /^([\s\S]*?)(`{3,}|~{3,})[ \t]*(?:json|jsonc)?[ \t]*\r?\n([\s\S]*?)\r?\n?\2[ \t]*$/i.exec(trimmed);
+  const match = /^([\s\S]*?)(`{3,}|~{3,})[ \t]*(?:json|jsonc|xml)?[ \t]*\r?\n([\s\S]*?)\r?\n?\2[ \t]*$/i.exec(trimmed);
   if (!match) return null;
   if (/```|~~~/.test(match[1])) return null;
-  if (match[1].trim() && !isShortPreamble(match[1])) return null;
+  const prefix = stripTrailingLanguageLabel(match[1]);
+  if (prefix.trim() && !isShortPreamble(prefix)) return null;
   const content = match[3].trim();
   return content ? { content } : null;
 }
@@ -205,8 +213,9 @@ function singleJsonObject(text) {
   } catch { return null; }
 }
 
-const hasArgumentsField = (obj) => obj && typeof obj === "object" && "arguments" in obj
-  && (typeof obj.arguments === "string" || (obj.arguments && typeof obj.arguments === "object" && !Array.isArray(obj.arguments)));
+const hasArgumentsField = (obj) => obj && typeof obj === "object" && ("arguments" in obj || "parameters" in obj)
+  && (typeof (obj.arguments ?? obj.parameters) === "string"
+    || ((obj.arguments ?? obj.parameters) && typeof (obj.arguments ?? obj.parameters) === "object" && !Array.isArray(obj.arguments ?? obj.parameters)));
 
 /** Accept untyped/bare tool payloads that are the whole reply: collapsed
  *  {"type":"<tool>","arguments":{…}}, {"name":"<tool>","arguments":…}, an
@@ -216,14 +225,15 @@ function toolPayloadShape(value, tools) {
   if (!tools.length) return null;
   if (Array.isArray(value)) {
     if (!value.length || !value.every((entry) => entry && typeof entry === "object" && !Array.isArray(entry)
-      && typeof entry.name === "string" && entry.name && "arguments" in entry)) return null;
+      && typeof entry.name === "string" && entry.name && ("arguments" in entry || "parameters" in entry))) return null;
     return { kind: "shape", type: "tool_calls", obj: { type: "tool_calls", calls: value } };
   }
   if (!value || typeof value !== "object" || ENVELOPE_TYPES.has(value.type)) return null;
-  if (Array.isArray(value.calls)) {
-    return { kind: "shape", type: "tool_calls", obj: { type: "tool_calls", calls: value.calls } };
+  const callList = Array.isArray(value.calls) ? value.calls : Array.isArray(value.tool_calls) ? value.tool_calls : null;
+  if (callList) {
+    return { kind: "shape", type: "tool_calls", obj: { type: "tool_calls", calls: callList } };
   }
-  if (typeof value.name === "string" && value.name && "arguments" in value) {
+  if (typeof value.name === "string" && value.name && ("arguments" in value || "parameters" in value)) {
     return { kind: "shape", type: "tool_call", obj: value };
   }
   if (typeof value.type === "string" && hasArgumentsField(value)) {
@@ -231,6 +241,20 @@ function toolPayloadShape(value, tools) {
     if (exists) return { kind: "shape", type: "tool_call", obj: { type: "tool_call", name: value.type, arguments: value.arguments } };
   }
   return null;
+}
+
+function embeddedToolPayloadCall(raw, tools) {
+  if (!tools.length) return null;
+  const text = String(raw ?? "");
+  if (!text.includes('"tool_calls"')) return null;
+  const start = text.indexOf("{");
+  const close = text.lastIndexOf("}");
+  if (start < 0 || close <= start) return null;
+  const wrapper = `${text.slice(0, start)} ${text.slice(close + 1)}`;
+  if (!/^[\s`]*(?:json|xml)?[\s`]*$/i.test(wrapper)) return null;
+  let value;
+  try { value = JSON.parse(text.slice(start, close + 1)); } catch { return null; }
+  return toolPayloadShape(value, tools);
 }
 
 function toolPayloadCall(raw, tools) {
@@ -246,7 +270,7 @@ function toolPayloadCall(raw, tools) {
     const shape = toolPayloadShape(value, tools);
     if (shape) return shape;
   }
-  return null;
+  return embeddedToolPayloadCall(raw, tools);
 }
 
 const DISPATCHER_NAME_RE = /^(?:tool[_-]?call|tool[_-]?calls|tool[_-]?dispatcher|dispatcher|call[_-]?tool|invoke[_-]?tool|execute[_-]?tool|mcp[_-]?call)$/i;
@@ -394,7 +418,7 @@ export function parseReply(text, options = {}) {
       // dispatcher. Unknown calls stay barriers: batches never wrap, and an
       // incompatible dispatcher schema falls back to the unknown-tool error.
       if (dispatcher && entries.length === 1) {
-        const args = normalizeToolArguments(entry.arguments);
+        const args = normalizeToolArguments(entry.arguments ?? entry.parameters);
         if (args.error) { errors.push(`${label}: ${args.error}`); return; }
         const wrapped = wrapDeferredCall(dispatcher, entry.name, args.value);
         if (wrapped) { calls.push({ name: dispatcherName, arguments: wrapped }); return; }
@@ -402,7 +426,7 @@ export function parseReply(text, options = {}) {
       errors.push(`${label}: unknown tool ${JSON.stringify(entry.name)}`);
       return;
     }
-    const args = normalizeToolArguments(entry.arguments);
+    const args = normalizeToolArguments(entry.arguments ?? entry.parameters);
     if (args.error) { errors.push(`${label}: ${args.error}`); return; }
     const schemaErrors = validateSchema(tool.function?.parameters ?? tool.parameters, args.value);
     if (schemaErrors.length) {

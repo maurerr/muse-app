@@ -418,6 +418,33 @@
       "tools": ["tool_call"],
       "input": "{\"type\":\"tool_call\",\"name\":\"read_file\",\"arguments\":\"not-json\"}",
       "expect": { "kind": "invalid", "errorsContain": ["arguments"] }
+    },
+    {
+      "name": "rendered language label before a fenced tool envelope is salvaged",
+      "tools": ["get_color"],
+      "input": "json\n\n```\n{\"type\":\"tool_call\",\"name\":\"get_color\",\"arguments\":{\"user\":\"me\"}}\n```",
+      "expect": { "kind": "tools", "calls": [{ "name": "get_color", "arguments": { "user": "me" } }] }
+    },
+    {
+      "name": "inline-code embedded tool_calls payload is salvaged",
+      "tools": ["search"],
+      "input": "`json {\"tool_calls\":[{\"name\":\"search\",\"arguments\":{\"q\":\"x\"}}]}`",
+      "expect": { "kind": "tools", "calls": [{ "name": "search", "arguments": { "q": "x" } }] }
+    },
+    {
+      "name": "bare tool payload accepts parameters alias",
+      "tools": ["get_color"],
+      "input": "{\"name\":\"get_color\",\"parameters\":{\"user\":\"me\"}}",
+      "expect": { "kind": "tools", "calls": [{ "name": "get_color", "arguments": { "user": "me" } }] }
+    },
+    {
+      "name": "embedded tool_calls object inside prose stays plain text",
+      "tools": ["search"],
+      "input": "The example looks like {\"tool_calls\":[{\"name\":\"search\",\"arguments\":{\"q\":\"x\"}}]} in docs.",
+      "expect": {
+        "kind": "final",
+        "text": "The example looks like {\"tool_calls\":[{\"name\":\"search\",\"arguments\":{\"q\":\"x\"}}]} in docs."
+      }
     }
   ]
 }
