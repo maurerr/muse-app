@@ -22,6 +22,8 @@ function defaultGatewaySource(log, options = {}) {
     return {
       getGateway: () => pool.getGateway(),
       getGatewayForAccount: (id) => pool.getGatewayForAccount(id),
+      reportFailure: (id, error) => pool.reportFailure(id, error),
+      markHealthy: (id) => pool.markHealthy(id),
     };
   }
   let gatewayPromise;
@@ -59,7 +61,12 @@ function defaultGatewaySource(log, options = {}) {
 export function createEngine(options = {}) {
   if (!options.getGateway) migrateLegacyState({ dataDir: options.dataDir });
   const source = options.getGateway
-    ? { getGateway: options.getGateway, getGatewayForAccount: options.getGatewayForAccount ?? null }
+    ? {
+        getGateway: options.getGateway,
+        getGatewayForAccount: options.getGatewayForAccount ?? null,
+        reportFailure: options.reportFailure ?? null,
+        markHealthy: options.markHealthy ?? null,
+      }
     : defaultGatewaySource(options.log, options);
   const getGateway = source.getGateway;
   const threadCache = configBool("threadCache", true)
@@ -97,17 +104,24 @@ export function createEngine(options = {}) {
       return gateway;
     };
     const pinned = Array.isArray(request.tools) && request.tools.length ? sessionKey : null;
-    const result = await sessions.runPinned(pinned, () => completeChat({
-      resolveGateway,
-      request,
-      threadCache,
-      ...coreEnvOptions(),
-      onTextDelta,
-      onStatus,
-      onSession: (id, meta) => sessions.onSession(id, meta),
-      signal,
-      sessionKey,
-    }));
+    let result;
+    try {
+      result = await sessions.runPinned(pinned, () => completeChat({
+        resolveGateway,
+        request,
+        threadCache,
+        ...coreEnvOptions(),
+        onTextDelta,
+        onStatus,
+        onSession: (id, meta) => sessions.onSession(id, meta),
+        signal,
+        sessionKey,
+      }));
+    } catch (e) {
+      if (gateway?.accountId) source.reportFailure?.(gateway.accountId, e);
+      throw e;
+    }
+    if (gateway?.accountId) source.markHealthy?.(gateway.accountId);
     sessions.finish(result, gateway);
     sessions.title(result, gateway, {
       clientName,

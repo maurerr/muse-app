@@ -6,6 +6,7 @@ import { fetchQuota } from "./core/quota.mjs";
 import { accessTokenFor } from "./core/auth.mjs";
 import { parseCookieInput, findCookie } from "./cookies.mjs";
 import { MuseGateway } from "./core/link.mjs";
+import { MuseAuthError, MuseReplyError } from "./core/errors.mjs";
 import { listDbAccounts, nextAccountLabel, openDb, upsertDbAccount } from "./db.mjs";
 
 /**
@@ -58,16 +59,45 @@ function hasAdditionalTokens(quota) {
 }
 
 /**
+ * Classify a connection or turn failure so the pool can cool accounts down
+ * appropriately. Auth failures stop retries until revalidation; quota
+ * exhaustion waits for the reset (or an hour); transient failures retry.
+ * Local request/reply errors and caller aborts say nothing about the account.
+ */
+export function classifyAccountFailure(error) {
+  if (!error) return "transient";
+  const name = String(error.name ?? "");
+  const message = String(error.message ?? error);
+  if (name === "AbortError" || name === "MuseReplyError" || error instanceof MuseReplyError) return null;
+  const status = Number(error.status);
+  if (name === "MuseAuthError" || error instanceof MuseAuthError || status === 401 || status === 403 || error.kind === "auth"
+      || /login expired|auth check|refused the login|rejected the access token|rejected this computer|invalid (?:account )?cookie|cookie (?:expired|invalid)|authentication (?:failed|required)|unauthorized|forbidden|account has no vm/i.test(message)) {
+    return "auth";
+  }
+  if (status === 402 || status === 429
+      || /quota|usage limit|rate limit|too many requests|limit reached|exhausted|out of (?:credits|tokens)|insufficient/i.test(message)) {
+    return "quota";
+  }
+  if (error.kind === "timeout" || status === 408 || status === 500 || status === 502 || status === 503 || status === 504
+      || /timed out|timeout|ECONN|ENOTFOUND|EAI_AGAIN|fetch failed|network|socket|connection (?:closed|ended|reset)|stream reset|not reachable|temporarily|unavailable/i.test(message)) {
+    return "transient";
+  }
+  return "unknown";
+}
+
+/**
  * Pool of one or more Muse accounts. connect() and getQuota() are injectable for tests.
  */
 export class AccountPool {
-  constructor({ accounts = [], connect = MuseGateway.connect, getQuota = defaultGetQuota, log, quotaTtlMs = 5 * 60 * 1000, cooldownMs = 30_000, now = Date.now } = {}) {
+  constructor({ accounts = [], connect = MuseGateway.connect, getQuota = defaultGetQuota, log, quotaTtlMs = 5 * 60 * 1000, cooldownMs = 30_000, quotaCooldownMs = 60 * 60 * 1000, transientCooldownMs = 0, now = Date.now } = {}) {
     this.now = now;
     this.connect = connect;
     this.getQuota = getQuota;
     this.log = log;
     this.quotaTtlMs = quotaTtlMs;
     this.cooldownMs = cooldownMs;
+    this.quotaCooldownMs = quotaCooldownMs;
+    this.transientCooldownMs = transientCooldownMs;
     this.states = accounts.map((account) => ({
       id: account.id,
       label: account.label ?? account.id,
@@ -80,10 +110,49 @@ export class AccountPool {
       useCount: 0,
       error: null,
       cooldownUntil: 0,
+      cooldownKind: null,
+      needsRevalidate: false,
       quota: account.quota ?? null,
       quotaAt: account.quotaAt ?? 0,
     }));
     if (!this.states.length) throw new Error("AccountPool requires at least one account");
+  }
+
+  #markFailure(state, error, { dropConnection = true } = {}) {
+    const kind = classifyAccountFailure(error);
+    if (!kind) return null;
+    state.error = error?.message ?? String(error);
+    if (dropConnection) state.gateway = null;
+    if (kind === "auth") {
+      state.needsRevalidate = true;
+      state.cooldownKind = "auth";
+      state.cooldownUntil = Number.MAX_SAFE_INTEGER;
+      state.gateway?.close?.("account-auth");
+      state.gateway = null;
+    } else if (kind === "quota") {
+      const resetAt = Date.parse(state.quota?.resetsAt ?? state.quota?.resetAt ?? "");
+      state.cooldownKind = "quota";
+      state.cooldownUntil = Number.isFinite(resetAt) && resetAt > this.now()
+        ? resetAt
+        : this.now() + this.quotaCooldownMs;
+      state.gateway?.close?.("account-quota");
+      state.gateway = null;
+    } else if (kind === "transient") {
+      state.cooldownKind = "transient";
+      state.cooldownUntil = this.now() + this.transientCooldownMs;
+    } else {
+      state.cooldownKind = "unknown";
+      state.cooldownUntil = this.now() + this.cooldownMs;
+    }
+    return kind;
+  }
+
+  /** Feed a runtime turn failure back to the pool so a failing account is
+   * cooled down according to the error class. Returns the failure kind. */
+  reportFailure(id, error) {
+    const state = this.states.find((s) => s.id === id);
+    if (!state) return null;
+    return this.#markFailure(state, error, { dropConnection: false });
   }
 
   #pick(exclude) {
@@ -140,12 +209,13 @@ export class AccountPool {
     const state = this.states.find((s) => s.id === id);
     if (!state) throw new Error(`Unknown Muse account: ${id}`);
     if (!state.enabled) throw new Error(`Muse account is disabled: ${state.label}`);
+    if (state.needsRevalidate || state.cooldownUntil > this.now()) {
+      throw new Error(state.error || `Muse account is cooling down: ${state.label}`);
+    }
     try {
       return await this.#connectState(state);
     } catch (e) {
-      state.error = e?.message ?? String(e);
-      state.cooldownUntil = this.now() + this.cooldownMs;
-      state.gateway = null;
+      this.#markFailure(state, e);
       throw e;
     }
   }
@@ -157,6 +227,9 @@ export class AccountPool {
       const state = this.#pick(exclude);
       if (!state) {
         if (lastError) throw lastError;
+        const blocked = this.states.find((s) => s.enabled && (s.needsRevalidate || s.cooldownUntil > this.now()));
+        if (blocked?.needsRevalidate) throw new Error(`Muse account needs revalidation: ${blocked.label}`);
+        if (blocked) throw new Error(`Muse account is cooling down: ${blocked.label}`);
         throw new Error("No enabled Muse accounts are available.");
       }
       exclude.add(state.id);
@@ -164,10 +237,8 @@ export class AccountPool {
         return await this.#connectState(state);
       } catch (e) {
         lastError = e;
-        state.error = e?.message ?? String(e);
-        state.cooldownUntil = this.now() + this.cooldownMs;
-        state.gateway = null;
-        this.log?.("account-failed", { id: state.id, error: state.error });
+        const kind = this.#markFailure(state, e);
+        if (kind) this.log?.("account-failed", { id: state.id, kind, error: state.error });
         // Auth failures on one account should not block other accounts; try the next one.
       }
     }
@@ -180,7 +251,7 @@ export class AccountPool {
     const enabled = this.states.filter((s) => s.enabled);
     await Promise.allSettled(enabled.map(async (state) => {
       try { await this.#connectState(state); }
-      catch (e) { state.error = e?.message ?? String(e); state.cooldownUntil = this.now() + this.cooldownMs; state.gateway = null; }
+      catch (e) { this.#markFailure(state, e); }
     }));
   }
 
@@ -202,12 +273,25 @@ export class AccountPool {
 
   addAccount(account) {
     const existing = this.states.find((s) => s.id === account.id);
-    if (existing) { existing.label = account.label ?? existing.label; existing.cookie = account.cookie; return existing; }
+    if (existing) {
+      existing.label = account.label ?? existing.label;
+      if (account.cookie !== undefined && account.cookie !== existing.cookie) {
+        existing.cookie = account.cookie;
+        existing.gateway?.close?.("account-updated");
+        existing.gateway = null;
+        existing.error = null;
+        existing.cooldownUntil = 0;
+        existing.cooldownKind = null;
+        existing.needsRevalidate = false;
+      }
+      return existing;
+    }
     const state = {
       id: account.id, label: account.label ?? account.id, cookie: account.cookie,
       enabled: account.enabled !== false, weight: account.weight ?? 1,
       gateway: null, connecting: null, lastUsed: 0, useCount: 0,
-      error: null, cooldownUntil: 0, quota: null, quotaAt: 0,
+      error: null, cooldownUntil: 0, cooldownKind: null, needsRevalidate: false,
+      quota: null, quotaAt: 0,
     };
     this.states.push(state);
     return state;
@@ -222,12 +306,26 @@ export class AccountPool {
       if (!state.enabled) { state.gateway?.close?.("account-disabled"); state.gateway = null; }
     }
     if (patch.weight !== undefined) state.weight = patch.weight;
+    if (patch.cookie !== undefined && patch.cookie !== state.cookie) {
+      state.cookie = patch.cookie;
+      state.gateway?.close?.("account-updated");
+      state.gateway = null;
+      state.error = null;
+      state.cooldownUntil = 0;
+      state.cooldownKind = null;
+      state.needsRevalidate = false;
+    }
     return true;
   }
 
   markHealthy(id) {
     const state = this.states.find((s) => s.id === id);
-    if (state) { state.error = null; state.cooldownUntil = 0; }
+    if (state) {
+      state.error = null;
+      state.cooldownUntil = 0;
+      state.cooldownKind = null;
+      state.needsRevalidate = false;
+    }
   }
 
   removeAccount(id) {
@@ -252,6 +350,8 @@ export class AccountPool {
         useCount: s.useCount,
         error: s.error,
         coolingDown: s.cooldownUntil > now,
+        needsRevalidate: Boolean(s.needsRevalidate),
+        cooldownKind: s.cooldownKind ?? null,
         quota: s.quota ? {
           remainingPercent: remaining,
           usedPercent: s.quota.usedPercent ?? s.quota.usage?.percent_used ?? null,

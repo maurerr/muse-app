@@ -776,12 +776,14 @@ export function startGateway(options = {}) {
           }));
         } catch (e) {
           if (abort.signal.aborted) { status = 499; return; }
+          if (turn.gateway?.accountId) accounts?.reportFailure?.(turn.gateway.accountId, e);
           const mapped = mapError(e);
           if (!sseStarted) return sendError(mapped.status, mapped.message, { type: mapped.type, code: mapped.code });
           writeSse(res, { error: { message: mapped.message, type: mapped.type, code: mapped.code } });
           res.end();
           return;
         }
+        if (turn.gateway?.accountId) accounts?.markHealthy?.(turn.gateway.accountId);
         meta.promptTokens = result.usage.prompt_tokens;
         meta.completionTokens = result.usage.completion_tokens;
         meta.cached = Boolean(result.cached);
@@ -905,6 +907,7 @@ export function startGateway(options = {}) {
           }));
         } catch (e) {
           if (abort.signal.aborted) { status = 499; return; }
+          if (turn.gateway?.accountId) accounts?.reportFailure?.(turn.gateway.accountId, e);
           const mapped = mapError(e);
           if (!sseStarted) return sendError(mapped.status, mapped.message, { type: mapped.type, code: mapped.code });
           writeSseEvent(res, "error", {
@@ -913,6 +916,7 @@ export function startGateway(options = {}) {
           res.end();
           return;
         }
+        if (turn.gateway?.accountId) accounts?.markHealthy?.(turn.gateway.accountId);
         meta.promptTokens = result.usage.prompt_tokens;
         meta.completionTokens = result.usage.completion_tokens;
         meta.cached = Boolean(result.cached);
