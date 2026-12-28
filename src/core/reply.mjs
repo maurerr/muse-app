@@ -249,6 +249,40 @@ function toolPayloadCall(raw, tools) {
   return null;
 }
 
+const DISPATCHER_NAME_RE = /^(?:tool[_-]?call|tool[_-]?calls|tool[_-]?dispatcher|dispatcher|call[_-]?tool|invoke[_-]?tool|execute[_-]?tool|mcp[_-]?call)$/i;
+
+function toolFunction(tool) {
+  return tool?.function ?? tool;
+}
+
+/** Exactly one declared dispatcher-like tool, if any. Multiple candidates are
+ *  ambiguous and must not be guessed. */
+function dispatcherTool(tools) {
+  const candidates = tools.filter((tool) => DISPATCHER_NAME_RE.test(String(toolFunction(tool)?.name ?? "")));
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
+/** Wrap an unlisted/deferred tool call in the declared dispatcher schema.
+ *  Returns null when the dispatcher cannot accept that shape; callers then
+ *  keep the existing unknown-tool validation error. */
+function wrapDeferredCall(dispatcher, name, args) {
+  const fn = toolFunction(dispatcher);
+  const schema = fn?.parameters;
+  if (!schema || typeof schema !== "object") return null;
+  const props = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+  let wrapped;
+  if (Object.prototype.hasOwnProperty.call(props, "calls")) {
+    wrapped = { calls: [{ name, arguments: args }] };
+  } else if (Object.prototype.hasOwnProperty.call(props, "tool_calls")) {
+    wrapped = { tool_calls: [{ name, arguments: args }] };
+  } else if (Object.prototype.hasOwnProperty.call(props, "name") && Object.prototype.hasOwnProperty.call(props, "arguments")) {
+    wrapped = { name, arguments: args };
+  } else {
+    return null;
+  }
+  return validateSchema(schema, wrapped).length === 0 ? wrapped : null;
+}
+
 function normalizeToolArguments(value) {
   if (typeof value === "string") {
     const trimmed = value.trim();
@@ -334,10 +368,18 @@ export function parseReply(text, options = {}) {
     }
     entries = shapeObj.calls;
   }
+  const dispatcher = dispatcherTool(tools);
+  const dispatcherName = dispatcher ? String(toolFunction(dispatcher)?.name ?? "") : null;
   if (toolChoice && typeof toolChoice === "object") {
     const requiredName = toolChoice.function?.name ?? toolChoice.name;
     if (requiredName && entries.some((e) => e?.name !== requiredName)) {
-      return { kind: "invalid", errors: [`tool_choice requires ${requiredName}, but another tool was called`] };
+      const singleDeferred = entries.length === 1 ? entries[0] : null;
+      const deferredToRequired = Boolean(dispatcher && dispatcherName === requiredName && singleDeferred
+        && typeof singleDeferred.name === "string" && singleDeferred.name
+        && !tools.some((t) => (t?.function?.name ?? t?.name) === singleDeferred.name));
+      if (!deferredToRequired) {
+        return { kind: "invalid", errors: [`tool_choice requires ${requiredName}, but another tool was called`] };
+      }
     }
   }
   const errors = [];
@@ -347,7 +389,19 @@ export function parseReply(text, options = {}) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) { errors.push(`${label}: must be an object`); return; }
     if (typeof entry.name !== "string" || !entry.name) { errors.push(`${label}: "name" must be a non-empty string`); return; }
     const tool = tools.find((t) => (t?.function?.name ?? t?.name) === entry.name);
-    if (!tool) { errors.push(`${label}: unknown tool ${JSON.stringify(entry.name)}`); return; }
+    if (!tool) {
+      // A single unlisted (deferred) function may route through the client's
+      // dispatcher. Unknown calls stay barriers: batches never wrap, and an
+      // incompatible dispatcher schema falls back to the unknown-tool error.
+      if (dispatcher && entries.length === 1) {
+        const args = normalizeToolArguments(entry.arguments);
+        if (args.error) { errors.push(`${label}: ${args.error}`); return; }
+        const wrapped = wrapDeferredCall(dispatcher, entry.name, args.value);
+        if (wrapped) { calls.push({ name: dispatcherName, arguments: wrapped }); return; }
+      }
+      errors.push(`${label}: unknown tool ${JSON.stringify(entry.name)}`);
+      return;
+    }
     const args = normalizeToolArguments(entry.arguments);
     if (args.error) { errors.push(`${label}: ${args.error}`); return; }
     const schemaErrors = validateSchema(tool.function?.parameters ?? tool.parameters, args.value);
