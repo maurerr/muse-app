@@ -65,8 +65,18 @@ The defining constraint: chats must not accumulate on Muse web.
 The model is prompted to reply in a structured envelope; replies are
 classified and validated before emission.
 
-- Malformed envelopes go through bounded repair and never reach the
-  client as raw JSON (no protocol leaks).
+- Tool definitions are rendered into the prompt as compact signatures
+  (required/optional markers, enums, ranges, nested types, and parameter
+  notes) while full JSON Schemas stay authoritative for validation.
+- Reply salvage covers fenced JSON (including rendered language labels),
+  bare `{name, arguments}` payloads, inline-code `tool_calls` wrappers,
+  XML `<tool_call>` blocks, and JSON-string arguments. Malformed
+  envelopes go through bounded repair and never reach the client as raw
+  JSON (no protocol leaks).
+- A single compatible dispatcher tool may route one unlisted deferred
+  tool call through its schema; multi-call batches with unknown tools
+  stay barriers, and ambiguous or incompatible dispatchers keep the
+  existing unknown-tool validation error.
 - Parallel tool calls are allowed only for parallel-safe
   read/search/list tools; mutating or unknown tools are barriers and
   never run inside a multi-call batch.
@@ -95,6 +105,11 @@ classified and validated before emission.
   same directory.
 - Account labels auto-name sequentially (`Account N`); re-saving
   preserves labels; legacy `Default` labels migrate on DB open.
+- Account failures are classified before cooldown: rejected logins
+  require revalidation and are not retried hot, quota exhaustion waits
+  for `resetsAt` or one hour, and transient timeouts/network errors
+  retry immediately. Runtime turn failures report back to the pool and
+  successful turns clear the cooldown.
 - Credentials/cookies stay in the local data directory and are never
   printed, logged, or sent anywhere except to Muse itself.
 

@@ -189,9 +189,19 @@ back, but every request runs on the same upstream agent.
 - Parallel tool calls return together, with stable streaming indices
 - `response_format`: `{"type":"json_object"}` or
   `{"type":"json_schema", "json_schema": {"name": …, "schema": …}}`
+- Tools are rendered as compact signatures (`name(arg?: type) — description`)
+  with required/optional markers, enums, ranges, and parameter notes; full
+  JSON Schemas still drive local argument validation
+- Replies are salvaged from fenced JSON (including rendered language labels),
+  bare `{name, arguments}` payloads, inline-code `tool_calls` wrappers, XML
+  `<tool_call>` blocks, and JSON-string arguments; malformed envelopes still
+  go through repair and never leak as raw text
+- A single compatible dispatcher tool (for example `tool_call` with a `calls`
+  schema) wraps one unlisted deferred tool call; unknown-tool batches remain
+  barriers and ambiguous or incompatible dispatchers return the unknown-tool
+  validation error
 - Tool calls and structured output are validated locally; invalid replies
   trigger up to 2 repair prompts before an error is returned
-- Malformed tool envelopes never leak to the user as raw text
 - If Muse answers with its canned "can't help you with this request right
   now" sentence, the turn is retried up to 2 times in the same side chat
   (streaming holds the sentence back until the retry settles); if it
@@ -237,7 +247,11 @@ back, but every request runs on the same upstream agent.
 - Quota-aware routing: healthy accounts first, tight and exhausted accounts
   later, additional-token balances respected
 - Least-recently-used rotation with per-account weights
-- Cooldown for accounts that fail to connect, with fallthrough to the next
+- Type-aware account cooldowns: rejected logins wait for revalidation, quota
+  exhaustion waits for the reset or about an hour, and transient timeouts or
+  network errors retry immediately; failures fall through to healthy accounts
+- Runtime turn failures feed back into the pool, and successful turns clear
+  the account cooldown
 - Account and status responses never include Muse cookies or account tokens
 
 ### CLI
