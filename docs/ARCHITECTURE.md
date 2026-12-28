@@ -14,22 +14,25 @@ everywhere. Design rules and phase history live in
   src/core/ ─────┼─ Pi provider        (in-process, no server)
   (transport,    ├─ OpenCode provider  (in-process; V2 via loopback bridge)
    protocol,     ├─ MCP stdio server   (ask_muse, muse_quota)
-   sessions)     └─ Antigravity bundle (MCP plugin)
+   sessions,     └─ Antigravity bundle (MCP plugin)
+   media)
 ```
 
 - `src/core/` — transport (auth, link, encryption, quota), the
   envelope protocol (prompt building, reply parsing, schema
   validation, repair loop, parallel-tool rules), attachments, the
-  session manager and ledger, and the completion engine
-  (`complete-chat.mjs`). Imports only `node:` builtins and sibling
-  core modules; `test/core-boundary.test.mjs` enforces this. Options
-  and state locations are injected by frontends — the core reads no
-  config and owns no paths.
+  session manager and ledger, the completion engine
+  (`complete-chat.mjs`), and agent-mediated media generation
+  (`media.mjs`). Imports only `node:` builtins and sibling core
+  modules; `test/core-boundary.test.mjs` enforces this. Options and
+  state locations are injected by frontends — the core reads no config
+  and owns no paths.
 - `src/engine.mjs` — in-process engine that wires the core to local
   state for the native frontends.
-- `src/gateway.mjs` + `src/responses.mjs` — OpenAI-compatible HTTP
-  adapter (Chat Completions and Responses) over the core, plus the
-  admin API the dashboard uses.
+- `src/gateway.mjs` + `src/responses.mjs` + `src/media.mjs` —
+  OpenAI-compatible HTTP adapter (Chat Completions, Responses, Images,
+  Videos, Media) over the core, plus the media stores/multipart
+  validation and the admin API the dashboard uses.
 - `src/mcp.mjs` — MCP stdio server.
 - `extensions/*` — per-harness entry points. They stay thin: host
   integration and metadata mapping, no protocol logic of their own.
@@ -49,7 +52,10 @@ The defining constraint: chats must not accumulate on Muse web.
   first use and deleted
   when the session ends, expires, or is evicted.
 - Auxiliary one-shot calls (titles, memory, evaluation) are ephemeral
-  and deleted immediately after replying.
+  and deleted immediately after replying. Media generation uses the same
+  pattern: its ephemeral side chat is ledgered before use, then deleted
+  with the generated workspace files after the request succeeds or
+  fails.
 - The session manager (`src/core/session-manager.mjs`) owns
   open/pin/reattach, TTL sweep, exact-turn restore, and compaction
   rotation.
@@ -92,6 +98,25 @@ classified and validated before emission.
 - Declared model limits: 1,048,576 context tokens, 131,072 output
   tokens, until real-user feedback justifies changing them.
 
+## Media generation
+
+- Muse exposes no separate image or video generation endpoint. The
+  gateway drives an ephemeral side chat (`generateMedia` in
+  `src/core/media.mjs`) that asks Muse's agent to use its own image or
+  video tool and save output under `workspace/`.
+- Generation polls `history()` rather than the unavailable
+  `/chat/subscribe`; assets are taken from `delta.presentation` first,
+  then assistant `resources`, then `sandbox://workspace/` links in
+  completed non-commentary messages.
+- Workspace paths are normalized and constrained to `workspace/` (no
+  escapes, URLs, or backslashes), downloads go through `/fs/raw/` with a
+  byte cap, and cleanup deletes the generated files (`/fs/delete` with
+  `recursive: true`) plus the side chat.
+- `src/media.mjs` parses JSON and multipart requests, validates prompts,
+  sizes, and raster reference images, serves images/videos from bounded
+  in-memory stores (TTL, entry count, byte cap), and tracks async video
+  tasks in memory. Nothing generated is written to disk.
+
 ## State and config
 
 - State is SQLite via built-in `node:sqlite` (`src/db.mjs`):
@@ -118,7 +143,12 @@ classified and validated before emission.
 ### Gateway + dashboard
 
 - Default bind `127.0.0.1:18765`; dashboard at `/admin`, API under
-  `/v1` (`/v1/chat/completions`, `/v1/responses`).
+  `/v1` (`/v1/chat/completions`, `/v1/responses`,
+  `/v1/images/generations`, `/v1/images/edits`, `/v1/videos*`,
+  `/v1/media/:id`).
+- Images and video tasks live in bounded in-memory stores and are
+  aborted/cleared on dispose; video tasks are cancellable and report
+  failures through the task object.
 - Dashboard is one file, `src/dashboard.html`, inline CSS/JS.
   Sidebar: Overview, Accounts, Connect, Activity, Settings (parent
   with `?section=` children; only the selected child is highlighted).
@@ -189,6 +219,10 @@ Four version-synced npm packages: `muse-app`, `pi-muse-app`,
 
 ## Known limits
 
+- Media generation is agent-mediated and prompt-driven, so dimensions,
+  duration, and format are not guaranteed; image requests must use
+  `n: 1` and cannot send edit masks, and video tasks accept at most one
+  reference image. In-memory media expires after the TTL or a restart.
 - No known Muse endpoint returns a real account name/email.
   `POST /api/auth/check` returns `access_token`, `viewer_id`,
   `session_binding_id`, and `outcome`; `viewer_id` is the planned

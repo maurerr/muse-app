@@ -193,11 +193,13 @@ export class MuseGateway {
     return streamId;
   }
 
-  request(verb, path, json, signal, timeoutMs = REQUEST_TIMEOUT_MS) {
+  request(verb, path, json, signal, timeoutMs = REQUEST_TIMEOUT_MS, options = {}) {
     return new Promise((resolve, reject) => {
       if (this.closedError) return reject(this.closedError);
+      const maxBytes = Number(options?.maxBytes);
       let streamId = 0;
       let status = 0;
+      let totalBytes = 0;
       const chunks = [];
       let finished = false;
       const entry = { handler: undefined, timer: undefined, reject: undefined };
@@ -213,7 +215,16 @@ export class MuseGateway {
       entry.handler = (frame) => {
         if (frame.kind === "reset") return finish(new MuseGatewayError(`Muse ${path} stream reset: ${frame.reason}`));
         if (frame.kind === "response") status = frame.status;
-        if (frame.data?.length) chunks.push(Buffer.from(frame.data));
+        if (frame.data?.length) {
+          if (Number.isFinite(maxBytes) && maxBytes > 0 && totalBytes + frame.data.length > maxBytes) {
+            if (streamId && !this.closedError) {
+              try { this.#sendFrames(this.channel.reset(streamId, "too-large")); } catch { /* ignore */ }
+            }
+            return finish(new MuseGatewayError(`Muse ${path} response exceeded the ${maxBytes}-byte limit.`, "too-large"));
+          }
+          totalBytes += frame.data.length;
+          chunks.push(Buffer.from(frame.data));
+        }
         if (frame.end) finish(null, { status, body: Buffer.concat(chunks) });
       };
       const onAbort = () => {
@@ -247,6 +258,17 @@ export class MuseGateway {
     }
     if (!text) return {};
     try { return JSON.parse(text); } catch { throw new MuseGatewayError(`Muse ${path} returned non-JSON: ${text.slice(0, 120)}`); }
+  }
+
+  /** Download a generated workspace file through /fs/raw with a byte cap. */
+  async downloadFile(path, { signal, maxBytes = 100 * 1024 * 1024, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+    const relative = String(path ?? "").replace(/^\/+/, "");
+    const encoded = relative.split("/").map(encodeURIComponent).join("/");
+    const res = await this.request("GET", `/fs/raw/${encoded}`, undefined, signal, timeoutMs, { maxBytes });
+    if (res.status < 200 || res.status >= 300) {
+      throw new MuseHttpError(res.status, `Muse /fs/raw failed: HTTP ${res.status}`);
+    }
+    return res.body;
   }
 
   async sendChat({ text, items, sessionId, deviceId, signal }) {

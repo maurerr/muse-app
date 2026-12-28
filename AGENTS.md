@@ -109,9 +109,11 @@ test-only host dependency, not a runtime dependency.
 bin/muse-app.mjs        CLI entry (login, ask, serve, mcp, quota, keys,
                         install, update, status; see --help)
 src/core/               transport, envelope protocol, session manager,
-                        completion engine, ledger, attachments, quota
+                        completion engine, ledger, attachments, quota,
+                        agent-mediated media generation
 src/engine.mjs          in-process engine shared by native frontends
 src/gateway.mjs         OpenAI-compatible HTTP gateway over the core
+src/media.mjs           gateway media stores, multipart, request shapes
 src/responses.mjs       Responses API adapter
 src/mcp.mjs             MCP stdio server (ask_muse, muse_quota)
 src/db.mjs              SQLite state: settings, accounts, keys, admin
@@ -201,6 +203,12 @@ docs/ROADMAP.md         design rules and phase history
   Malformed model envelopes go through bounded repair and never reach
   the client as raw JSON. Parallel tool calls only for parallel-safe
   read/search/list tools; mutating or unknown tools are barriers.
+- **Media generation:** agent-mediated via an ephemeral ledgered side
+  chat (`src/core/media.mjs`); poll `history()` (not `/chat/subscribe`),
+  prefer `delta.presentation`, constrain assets to `workspace/`, then
+  delete generated files and the session. Media/task stores are memory
+  only; never write generated media to disk or fetch remote reference
+  URLs.
 
 ## Before you report done
 

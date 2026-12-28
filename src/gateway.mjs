@@ -8,6 +8,11 @@ import {
 } from "./config.mjs";
 import { MuseAuthError, MuseReplyError } from "./core/errors.mjs";
 import { completeChat } from "./core/complete-chat.mjs";
+import { generateMedia } from "./core/media.mjs";
+import {
+  createMediaStore, createVideoTaskStore, DEFAULT_MEDIA_TTL_MS, imageResponse, parseImageEditRequest,
+  parseImageGenerationRequest, parseMultipart, parseVideoRequest, videoFilename, videoObject,
+} from "./media.mjs";
 import { MuseGatewayError } from "./core/link.mjs";
 import { MuseHttpError } from "./core/auth.mjs";
 import { bearerToken } from "./keystore.mjs";
@@ -115,7 +120,7 @@ function modelObject(id, reasoning = reasoningEnabled()) {
   };
 }
 
-async function readBody(req) {
+async function readRawBody(req) {
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
@@ -123,9 +128,28 @@ async function readBody(req) {
     if (size > maxBodyBytes()) throw Object.assign(new Error("request body too large"), { status: 413 });
     chunks.push(chunk);
   }
-  if (!size) return {};
-  try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  return Buffer.concat(chunks);
+}
+
+async function readBody(req) {
+  const raw = await readRawBody(req);
+  if (!raw.length) return {};
+  try { return JSON.parse(raw.toString("utf8")); }
   catch { throw Object.assign(new Error("request body is not valid JSON"), { status: 400 }); }
+}
+
+const isMultipartRequest = (req) => /^multipart\/form-data\s*(?:;|$)/i.test(String(req.headers["content-type"] ?? ""));
+
+async function readMultipartOrJson(req) {
+  if (isMultipartRequest(req)) {
+    const raw = await readRawBody(req);
+    return { multipart: parseMultipart(raw, req.headers["content-type"]) };
+  }
+  return { body: await readBody(req) };
+}
+
+function decodePathSegment(value) {
+  try { return decodeURIComponent(value); } catch { return null; }
 }
 
 function chunkText(text, size = 140) {
@@ -226,6 +250,26 @@ export function startGateway(options = {}) {
   const log = options.log ?? (() => {});
   const requestLog = options.requestLog ?? new RequestLog();
   const responseStore = options.responseStore ?? new ResponseStore();
+  const mediaStore = options.mediaStore ?? createMediaStore({
+    ...(options.mediaTtlMs ? { ttlMs: options.mediaTtlMs } : {}),
+    ...(options.mediaMaxEntries ? { maxEntries: options.mediaMaxEntries } : {}),
+    ...(options.mediaMaxBytes ? { maxBytes: options.mediaMaxBytes } : {}),
+  });
+  const videoTasks = options.videoTasks ?? createVideoTaskStore({
+    ...(options.mediaTtlMs ? { ttlMs: options.mediaTtlMs } : {}),
+  });
+  const activeMediaTasks = new Set();
+  const abortMediaTasks = () => {
+    for (const task of activeMediaTasks) {
+      try { task.controller?.abort(); } catch { /* ignore */ }
+    }
+    for (const task of videoTasks.list()) {
+      try { task.controller?.abort(); } catch { /* ignore */ }
+    }
+  };
+  const mediaTimeoutMs = () => options.mediaTimeoutMs ?? Math.max(240_000, coreEnvOptions().timeoutMs);
+  const mediaPollMs = options.mediaPollMs;
+  const mediaGraceMs = options.mediaGraceMs;
   const threadCache = options.threadCache !== undefined
     ? options.threadCache
     : (configBool("threadCache", true)
@@ -296,6 +340,16 @@ export function startGateway(options = {}) {
     res.on("close", () => { if (!res.writableEnded) abort.abort(); });
     const sendJson = (code, value, headers) => { status = code; json(res, code, value, headers); };
     const sendError = (code, message, opts) => { status = code; openaiError(res, code, message, opts); };
+    const publicBase = () => {
+      const proto = requestIsHttps(req) ? "https" : "http";
+      const rawHost = String(req.headers.host ?? "").trim();
+      const headerHost = /^[A-Za-z0-9.\-:\[\]]+$/.test(rawHost) ? rawHost : null;
+      if (headerHost) return `${proto}://${headerHost}`;
+      const bindHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+      const address = server.address();
+      const actualPort = typeof address === "object" && address ? address.port : port;
+      return `${proto}://${bindHost}:${actualPort}`;
+    };
     try {
       if (req.method === "GET" && (url.pathname === "/healthz" || url.pathname === "/readyz")) {
         return sendJson(200, { ok: true, service: "muse-app", version: VERSION });
@@ -716,6 +770,195 @@ export function startGateway(options = {}) {
         return sendJson(200, modelObject(id, reasoningOn()));
       }
 
+      if (req.method === "POST" && url.pathname === "/v1/images/generations") {
+        meta = { endpoint: "images.generations" };
+        let body;
+        try { body = await readBody(req); }
+        catch (e) { return sendError(e.status ?? 400, e.message); }
+        const request = parseImageGenerationRequest(body);
+        meta.model = request.model ?? DEFAULT_MODEL;
+        const turn = turnGateway();
+        let gateway = null;
+        let result;
+        const env = coreEnvOptions();
+        try {
+          gateway = await turn.resolve(null);
+          result = await generateMedia({
+            gateway, kind: "image", prompt: request.prompt, references: request.references,
+            size: request.size, outputFormat: request.outputFormat,
+            inlineFileMaxBytes: env.inlineFileMaxBytes, timeoutMs: mediaTimeoutMs(),
+            pollMs: mediaPollMs, graceMs: mediaGraceMs,
+            onSession, deleteSession: (id) => sessions.attemptDelete(id, gateway),
+            signal: abort.signal, log,
+          });
+        } catch (e) {
+          if (abort.signal.aborted) { status = 499; return; }
+          if (gateway?.accountId) accounts?.reportFailure?.(gateway.accountId, e);
+          throw e;
+        }
+        if (gateway?.accountId) accounts?.markHealthy?.(gateway.accountId);
+        if (gateway?.accountId) meta.account = gateway.accountId;
+        const asset = result.assets.find((item) => item.kind === "image") ?? result.assets[0];
+        if (!asset) return sendError(502, "Muse did not return a generated image.", { type: "api_error", code: "media_not_generated" });
+        return sendJson(200, imageResponse({ assets: [asset], responseFormat: request.responseFormat, baseUrl: publicBase(), mediaStore }));
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/images/edits") {
+        meta = { endpoint: "images.edits" };
+        const input = await readMultipartOrJson(req);
+        const request = parseImageEditRequest(input);
+        meta.model = request.model ?? DEFAULT_MODEL;
+        const turn = turnGateway();
+        let gateway = null;
+        let result;
+        const env = coreEnvOptions();
+        try {
+          gateway = await turn.resolve(null);
+          result = await generateMedia({
+            gateway, kind: "image", prompt: request.prompt, references: request.references,
+            size: request.size, outputFormat: request.outputFormat,
+            inlineFileMaxBytes: env.inlineFileMaxBytes, timeoutMs: mediaTimeoutMs(),
+            pollMs: mediaPollMs, graceMs: mediaGraceMs,
+            onSession, deleteSession: (id) => sessions.attemptDelete(id, gateway),
+            signal: abort.signal, log,
+          });
+        } catch (e) {
+          if (abort.signal.aborted) { status = 499; return; }
+          if (gateway?.accountId) accounts?.reportFailure?.(gateway.accountId, e);
+          throw e;
+        }
+        if (gateway?.accountId) accounts?.markHealthy?.(gateway.accountId);
+        if (gateway?.accountId) meta.account = gateway.accountId;
+        const asset = result.assets.find((item) => item.kind === "image") ?? result.assets[0];
+        if (!asset) return sendError(502, "Muse did not return a generated image.", { type: "api_error", code: "media_not_generated" });
+        return sendJson(200, imageResponse({ assets: [asset], responseFormat: request.responseFormat, baseUrl: publicBase(), mediaStore }));
+      }
+
+      const mediaMatch = /^\/v1\/media\/([^/]+)$/.exec(url.pathname);
+      if (req.method === "GET" && mediaMatch) {
+        meta = { endpoint: "media" };
+        const id = decodePathSegment(mediaMatch[1]);
+        const entry = id ? mediaStore.get(id) : null;
+        if (!entry) return sendError(404, "Media not found or expired.", { code: "media_not_found" });
+        status = 200;
+        res.writeHead(200, {
+          "Content-Type": entry.mimeType,
+          "Content-Length": entry.data.length,
+          "Content-Disposition": `inline; filename="${String(entry.filename).replace(/["\\\r\n]/g, "_")}"`,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.end(entry.data);
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/videos") {
+        meta = { endpoint: "videos.create" };
+        const input = await readMultipartOrJson(req);
+        const request = parseVideoRequest(input);
+        meta.model = request.model ?? DEFAULT_MODEL;
+        const id = `video_${randomUUID().replace(/-/g, "")}`;
+        const controller = new AbortController();
+        const task = videoTasks.create({
+          id, model: request.model ?? DEFAULT_MODEL, size: request.size, seconds: request.seconds,
+          status: "queued", progress: 0, controller, mediaId: null, error: null,
+        });
+        activeMediaTasks.add(task);
+        const env = coreEnvOptions();
+        void (async () => {
+          let gateway = null;
+          try {
+            task.status = "in_progress";
+            task.progress = 25;
+            gateway = await resolveGateway();
+            const result = await generateMedia({
+              gateway, kind: "video", prompt: request.prompt, references: request.references,
+              size: request.size, seconds: request.seconds,
+              inlineFileMaxBytes: env.inlineFileMaxBytes, timeoutMs: mediaTimeoutMs(),
+              pollMs: mediaPollMs, graceMs: mediaGraceMs,
+              onSession, deleteSession: (sessionId) => sessions.attemptDelete(sessionId, gateway),
+              signal: controller.signal, log,
+            });
+            if (videoTasks.get(task.id) !== task) return;
+            const asset = result.assets.find((item) => item.kind === "video") ?? result.assets[0];
+            if (!asset) throw new MuseReplyError("Muse did not return a generated video.", { status: 502, code: "media_not_generated" });
+            const stored = mediaStore.put({
+              data: asset.data, mimeType: asset.mimeType, filename: asset.filename, kind: "video",
+              width: asset.width, height: asset.height, durationMs: asset.durationMs,
+            });
+            task.mediaId = stored.id;
+            task.mimeType = stored.mimeType;
+            task.filename = stored.filename;
+            if (asset.durationMs) task.actualSeconds = Math.max(1, Math.round(asset.durationMs / 1000));
+            if (asset.width && asset.height) task.actualSize = `${asset.width}x${asset.height}`;
+            task.status = "completed";
+            task.progress = 100;
+            task.completedAt = videoTasks.now();
+            task.expiresAt = task.completedAt + (options.mediaTtlMs ?? DEFAULT_MEDIA_TTL_MS);
+            if (gateway?.accountId) accounts?.markHealthy?.(gateway.accountId);
+          } catch (e) {
+            if (!controller.signal.aborted && gateway?.accountId) accounts?.reportFailure?.(gateway.accountId, e);
+            if (!controller.signal.aborted && videoTasks.get(task.id) === task) {
+              task.status = "failed";
+              task.progress = 100;
+              task.completedAt = videoTasks.now();
+              task.error = { message: e?.message ?? String(e), code: e?.code ?? "video_generation_failed" };
+            }
+          } finally {
+            activeMediaTasks.delete(task);
+            task.controller = null;
+          }
+        })();
+        return sendJson(200, videoObject(task));
+      }
+
+      if (req.method === "GET" && url.pathname === "/v1/videos") {
+        meta = { endpoint: "videos.list" };
+        return sendJson(200, { object: "list", data: videoTasks.list().map(videoObject) });
+      }
+
+      const videoContentMatch = /^\/v1\/videos\/([^/]+)\/content$/.exec(url.pathname);
+      if (req.method === "GET" && videoContentMatch) {
+        meta = { endpoint: "videos.content" };
+        const id = decodePathSegment(videoContentMatch[1]);
+        const task = id ? videoTasks.get(id) : null;
+        if (!task) return sendError(404, "Video not found.", { code: "video_not_found" });
+        if (task.status === "failed") return sendError(409, task.error?.message ?? "Video generation failed.", { type: "api_error", code: task.error?.code ?? "video_generation_failed" });
+        if (task.status !== "completed") return sendError(409, "Video is still generating; poll GET /v1/videos/:id first.", { code: "video_not_ready" });
+        const stored = task.mediaId ? mediaStore.get(task.mediaId) : null;
+        if (!stored) return sendError(410, "Generated video has expired.", { code: "media_expired" });
+        status = 200;
+        res.writeHead(200, {
+          "Content-Type": stored.mimeType,
+          "Content-Length": stored.data.length,
+          "Content-Disposition": `inline; filename="${videoFilename(task).replace(/["\\\r\n]/g, "_")}"`,
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.end(stored.data);
+        return;
+      }
+
+      const videoMatch = /^\/v1\/videos\/([^/]+)$/.exec(url.pathname);
+      if (req.method === "GET" && videoMatch) {
+        meta = { endpoint: "videos.get" };
+        const id = decodePathSegment(videoMatch[1]);
+        const task = id ? videoTasks.get(id) : null;
+        if (!task) return sendError(404, "Video not found.", { code: "video_not_found" });
+        return sendJson(200, videoObject(task));
+      }
+      if (req.method === "DELETE" && videoMatch) {
+        meta = { endpoint: "videos.delete" };
+        const id = decodePathSegment(videoMatch[1]);
+        const task = id ? videoTasks.get(id) : null;
+        if (!task) return sendError(404, "Video not found.", { code: "video_not_found" });
+        try { task.controller?.abort(); } catch { /* ignore */ }
+        if (task.mediaId) mediaStore.remove(task.mediaId);
+        activeMediaTasks.delete(task);
+        videoTasks.remove(task.id);
+        return sendJson(200, { id: task.id, object: "video.deleted", deleted: true });
+      }
+
       if (req.method === "POST" && url.pathname === "/v1/chat/completions") {
         let body;
         try { body = await readBody(req); }
@@ -958,10 +1201,13 @@ export function startGateway(options = {}) {
   server.on("clientError", (err, socket) => {
     socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
   });
-  server.on("close", () => { sessions.stop(); });
+  server.on("close", () => { sessions.stop(); abortMediaTasks(); });
   const dispose = async () => {
+    abortMediaTasks();
     await sessions.dispose();
     responseStore.clear();
+    mediaStore.clear();
+    videoTasks.clear();
   };
   return new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -970,7 +1216,7 @@ export function startGateway(options = {}) {
       const actualPort = typeof address === "object" && address ? address.port : port;
       resolve({
         server, host, port: actualPort, url: `http://${host}:${actualPort}`,
-        threadCache, responseStore, requestLog, accounts, dispose, cleanupSessions, sessionLedger, sessionManager: sessions,
+        threadCache, responseStore, mediaStore, videoTasks, requestLog, accounts, dispose, cleanupSessions, sessionLedger, sessionManager: sessions,
       });
     });
   });
