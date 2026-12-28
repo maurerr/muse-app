@@ -52,6 +52,61 @@ function isShortPreamble(prefix) {
   return true;
 }
 
+function extractFence(text) {
+  const trimmed = String(text ?? "").trim();
+  if (!trimmed) return null;
+  const match = /^([\s\S]*?)(`{3,}|~{3,})[ \t]*(?:json|jsonc)?[ \t]*\r?\n([\s\S]*?)\r?\n?\2[ \t]*$/i.exec(trimmed);
+  if (!match) return null;
+  if (/```|~~~/.test(match[1])) return null;
+  if (match[1].trim() && !isShortPreamble(match[1])) return null;
+  const content = match[3].trim();
+  return content ? { content } : null;
+}
+
+function parseXmlToolCalls(text) {
+  const trimmed = String(text ?? "").trim();
+  if (!/^<\s*(?:tool_calls?|tool-call)\b/i.test(trimmed)) return null;
+  const re = /<\s*(tool_calls?|tool-call)\b[^>]*>([\s\S]*?)<\s*\/\s*(tool_calls?|tool-call)\s*>/gi;
+  const entries = [];
+  let blocks = 0;
+  let pos = 0;
+  let match;
+  const invalid = (error) => ({ kind: "invalid", error });
+  while ((match = re.exec(trimmed))) {
+    if (trimmed.slice(pos, match.index).trim()) {
+      return invalid("reply looked like a tool-call block but had content between blocks; send exactly one valid JSON envelope");
+    }
+    const open = match[1].toLowerCase().replace(/-/g, "_");
+    const close = match[3].toLowerCase().replace(/-/g, "_");
+    if (open !== close) return invalid("reply looked like a tool-call block but its tags did not match; send exactly one valid JSON envelope");
+    pos = re.lastIndex;
+    blocks++;
+    let value;
+    try {
+      value = JSON.parse(match[2].trim());
+    } catch {
+      return invalid("reply looked like a protocol envelope but was not valid JSON; send exactly one valid JSON object");
+    }
+    if (Array.isArray(value)) entries.push(...value);
+    else if (value && typeof value === "object" && Array.isArray(value.calls)) entries.push(...value.calls);
+    else if (value && typeof value === "object") entries.push(value);
+    else return invalid("reply looked like a tool-call block but did not contain a JSON object");
+  }
+  if (!blocks) return invalid("reply looked like a tool-call block but was malformed; send exactly one valid JSON envelope");
+  if (trimmed.slice(pos).trim()) {
+    return invalid("reply looked like a tool-call block but had trailing content; send exactly one valid JSON envelope");
+  }
+  if (!entries.length) return { kind: "invalid", error: '"calls" must not be empty' };
+  if (entries.length === 1) {
+    const entry = entries[0];
+    if (entry && typeof entry === "object" && !Array.isArray(entry) && entry.type === "final") {
+      return { kind: "shape", type: "final", obj: entry };
+    }
+    return { kind: "shape", type: "tool_call", obj: entry };
+  }
+  return { kind: "shape", type: "tool_calls", obj: { type: "tool_calls", calls: entries } };
+}
+
 function salvageFinalHit(text) {
   const trimmed = text.trim();
   const starts = [...trimmed.matchAll(/\{\s*"type"\s*:\s*"final"\s*,\s*"text"\s*:\s*"/g)].map((m) => m.index ?? -1);
@@ -72,14 +127,17 @@ function salvageFinalHit(text) {
 }
 
 function protocolShape(text) {
+  const xml = parseXmlToolCalls(text);
+  if (xml) return xml;
   const hits = envelopeHits(text);
   if (hits.length > 1) return { kind: "ambiguous", count: hits.length };
   if (hits.length === 1) {
     const hit = hits[0];
     const prefix = text.slice(0, hit.start);
     const suffix = text.slice(hit.end);
-    if (suffix.trim() !== "" || FENCE.test(prefix) || FENCE.test(suffix) || !isShortPreamble(prefix)) return { kind: "none" };
-    return { kind: "shape", type: hit.value.type, obj: hit.value };
+    if (suffix.trim() === "" && !FENCE.test(prefix) && !FENCE.test(suffix) && isShortPreamble(prefix)) {
+      return { kind: "shape", type: hit.value.type, obj: hit.value };
+    }
   }
   const salvaged = salvageFinalHit(text);
   if (salvaged) {
@@ -87,6 +145,14 @@ function protocolShape(text) {
     const suffix = text.slice(salvaged.end);
     if (suffix.trim() === "" && !FENCE.test(prefix) && isShortPreamble(prefix)) {
       return { kind: "shape", type: "final", finalText: salvaged.value };
+    }
+  }
+  const fence = extractFence(text);
+  if (fence) {
+    const inner = protocolShape(fence.content);
+    if (inner.kind !== "none") return inner;
+    if (/^\s*\{\s*"type"\s*:\s*"(tool_call|tool_calls|final)"/.test(fence.content)) {
+      return { kind: "invalid", error: "reply looked like a protocol envelope but was not valid JSON or had trailing content; send exactly one valid JSON object, escaping newlines and quotes inside strings" };
     }
   }
   return { kind: "none" };
@@ -139,16 +205,64 @@ function singleJsonObject(text) {
   } catch { return null; }
 }
 
-/** Models sometimes collapse the tool envelope to {"type":"<tool>","arguments":{…}}
- *  instead of {"type":"tool_call","name":"<tool>",…}. Accept that shorthand
- *  when type names a declared tool. */
-function collapsedToolCall(raw, tools) {
-  const obj = singleJsonObject(raw);
-  if (!obj || typeof obj.type !== "string" || ENVELOPE_TYPES.has(obj.type)) return null;
-  if (typeof obj.name === "string" && obj.name) return null;
-  if (!obj.arguments || typeof obj.arguments !== "object" || Array.isArray(obj.arguments)) return null;
-  const exists = tools.some((t) => (t?.function?.name ?? t?.name) === obj.type);
-  return exists ? { type: "tool_call", name: obj.type, arguments: obj.arguments } : null;
+const hasArgumentsField = (obj) => obj && typeof obj === "object" && "arguments" in obj
+  && (typeof obj.arguments === "string" || (obj.arguments && typeof obj.arguments === "object" && !Array.isArray(obj.arguments)));
+
+/** Accept untyped/bare tool payloads that are the whole reply: collapsed
+ *  {"type":"<tool>","arguments":{…}}, {"name":"<tool>","arguments":…}, an
+ *  entry array, or {"calls":[…]} with no type field. Fenced payloads use the
+ *  same path; schema validation still runs for every call. */
+function toolPayloadShape(value, tools) {
+  if (!tools.length) return null;
+  if (Array.isArray(value)) {
+    if (!value.length || !value.every((entry) => entry && typeof entry === "object" && !Array.isArray(entry)
+      && typeof entry.name === "string" && entry.name && "arguments" in entry)) return null;
+    return { kind: "shape", type: "tool_calls", obj: { type: "tool_calls", calls: value } };
+  }
+  if (!value || typeof value !== "object" || ENVELOPE_TYPES.has(value.type)) return null;
+  if (Array.isArray(value.calls)) {
+    return { kind: "shape", type: "tool_calls", obj: { type: "tool_calls", calls: value.calls } };
+  }
+  if (typeof value.name === "string" && value.name && "arguments" in value) {
+    return { kind: "shape", type: "tool_call", obj: value };
+  }
+  if (typeof value.type === "string" && hasArgumentsField(value)) {
+    const exists = tools.some((t) => (t?.function?.name ?? t?.name) === value.type);
+    if (exists) return { kind: "shape", type: "tool_call", obj: { type: "tool_call", name: value.type, arguments: value.arguments } };
+  }
+  return null;
+}
+
+function toolPayloadCall(raw, tools) {
+  if (!tools.length) return null;
+  const sources = [String(raw ?? "").trim()];
+  const fence = extractFence(raw);
+  if (fence) sources.push(fence.content);
+  if (/^\s*<\s*(?:tool_calls?|tool-call)\b/i.test(sources[0])) return null;
+  for (const source of sources) {
+    if (!source || (!source.startsWith("{") && !source.startsWith("["))) continue;
+    let value;
+    try { value = JSON.parse(source); } catch { continue; }
+    const shape = toolPayloadShape(value, tools);
+    if (shape) return shape;
+  }
+  return null;
+}
+
+function normalizeToolArguments(value) {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return { error: '"arguments" must be a JSON object' };
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { error: '"arguments" must be a JSON object' };
+      return { value: parsed };
+    } catch {
+      return { error: '"arguments" must be a JSON object or a valid JSON object string' };
+    }
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { error: '"arguments" must be a JSON object' };
+  return { value };
 }
 
 /** True for a bare JSON value that is clearly a malformed tool envelope. */
@@ -169,32 +283,34 @@ export function parseReply(text, options = {}) {
   const parallel = options.parallel !== false;
   const toolChoice = options.toolChoice ?? "auto";
   const raw = String(text ?? "");
-  const shape = protocolShape(raw);
+  let shape = protocolShape(raw);
+  if (shape.kind === "invalid") return { kind: "invalid", errors: [shape.error] };
   if (shape.kind === "ambiguous") return { kind: "invalid", errors: [`reply contained ${shape.count} protocol envelopes; send exactly one`] };
+  if (shape.kind === "none") {
+    const payload = toolPayloadCall(raw, tools);
+    if (payload) shape = payload;
+  }
   let shapeType = shape.kind === "shape" ? shape.type : undefined;
   let shapeObj = shape.kind === "shape" ? shape.obj : undefined;
   if (shape.kind === "none") {
-    const collapsed = collapsedToolCall(raw, tools);
-    if (collapsed) {
-      shapeType = "tool_call";
-      shapeObj = collapsed;
-    } else {
-      // A reply that starts as a protocol envelope but fails to parse (e.g.
-      // a raw newline inside a tool argument string) must go through repair,
-      // never leak to the client as final text.
-      if (/^\s*\{\s*"type"\s*:\s*"(tool_call|tool_calls|final)"/.test(raw)) {
-        return { kind: "invalid", errors: ["reply looked like a protocol envelope but was not valid JSON or had trailing content; send exactly one valid JSON object, escaping newlines and quotes inside strings"] };
-      }
-      if (tools.length && looksLikeToolEnvelope(raw)) {
-        return { kind: "invalid", errors: ["reply looked like a protocol envelope but had an unrecognized shape; use {\"type\":\"final\",\"text\":...}, {\"type\":\"tool_call\",\"name\":...,\"arguments\":{...}}, or {\"type\":\"tool_calls\",\"calls\":[...]}"] };
-      }
-      // Plain prose is a valid answer when no tool call is forced.
-      if (toolChoice === "required" || (toolChoice && typeof toolChoice === "object")) {
-        return { kind: "invalid", errors: ["tool_choice requires a tool call, but the reply was plain text"] };
-      }
-      if (options.requireJson) return { kind: "invalid", errors: ["reply was plain text, not a protocol envelope"] };
-      return { kind: "final", text: raw };
+    // A reply that starts as a protocol envelope but fails to parse (e.g.
+    // a raw newline inside a tool argument string) must go through repair,
+    // never leak to the client as final text.
+    if (/^\s*\{\s*"type"\s*:\s*"(tool_call|tool_calls|final)"/.test(raw)) {
+      return { kind: "invalid", errors: ["reply looked like a protocol envelope but was not valid JSON or had trailing content; send exactly one valid JSON object, escaping newlines and quotes inside strings"] };
     }
+    if (tools.length && looksLikeToolEnvelope(raw)) {
+      return { kind: "invalid", errors: ["reply looked like a protocol envelope but had an unrecognized shape; use {\"type\":\"final\",\"text\":...}, {\"type\":\"tool_call\",\"name\":...,\"arguments\":{...}}, or {\"type\":\"tool_calls\",\"calls\":[...]}"] };
+    }
+    if (tools.length && /^\s*\{\s*"name"\s*:/.test(raw)) {
+      return { kind: "invalid", errors: ["reply looked like a tool call but was not valid JSON or had trailing content; send exactly one valid JSON object with name and arguments"] };
+    }
+    // Plain prose is a valid answer when no tool call is forced.
+    if (toolChoice === "required" || (toolChoice && typeof toolChoice === "object")) {
+      return { kind: "invalid", errors: ["tool_choice requires a tool call, but the reply was plain text"] };
+    }
+    if (options.requireJson) return { kind: "invalid", errors: ["reply was plain text, not a protocol envelope"] };
+    return { kind: "final", text: raw };
   }
   if (shapeType === "final") {
     if (toolChoice === "required" || (toolChoice && typeof toolChoice === "object")) {
@@ -232,15 +348,14 @@ export function parseReply(text, options = {}) {
     if (typeof entry.name !== "string" || !entry.name) { errors.push(`${label}: "name" must be a non-empty string`); return; }
     const tool = tools.find((t) => (t?.function?.name ?? t?.name) === entry.name);
     if (!tool) { errors.push(`${label}: unknown tool ${JSON.stringify(entry.name)}`); return; }
-    if (!entry.arguments || typeof entry.arguments !== "object" || Array.isArray(entry.arguments)) {
-      errors.push(`${label}: "arguments" must be a JSON object`); return;
-    }
-    const schemaErrors = validateSchema(tool.function?.parameters ?? tool.parameters, entry.arguments);
+    const args = normalizeToolArguments(entry.arguments);
+    if (args.error) { errors.push(`${label}: ${args.error}`); return; }
+    const schemaErrors = validateSchema(tool.function?.parameters ?? tool.parameters, args.value);
     if (schemaErrors.length) {
       errors.push(...schemaErrors.map((e) => `${label} (${entry.name}): ${e}`));
       return;
     }
-    calls.push({ name: entry.name, arguments: entry.arguments });
+    calls.push({ name: entry.name, arguments: args.value });
   });
   if (errors.length) return { kind: "invalid", errors };
   return { kind: "tools", calls };

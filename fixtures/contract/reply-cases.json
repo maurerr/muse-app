@@ -75,13 +75,11 @@
       }
     },
     {
-      "name": "fenced envelope stays plain text",
+      "name": "fenced tool envelope is salvaged",
       "tools": ["get_color"],
       "input": "```json\n{\"type\":\"tool_call\",\"name\":\"get_color\",\"arguments\":{\"user\":\"me\"}}\n```",
-      "expect": {
-        "kind": "final",
-        "text": "```json\n{\"type\":\"tool_call\",\"name\":\"get_color\",\"arguments\":{\"user\":\"me\"}}\n```"
-      }
+      "signal": "tool_call",
+      "expect": { "kind": "tools", "calls": [{ "name": "get_color", "arguments": { "user": "me" } }] }
     },
     {
       "name": "single tool call",
@@ -211,6 +209,65 @@
       "options": { "requireJson": true },
       "input": "plain text",
       "expect": { "kind": "invalid", "errorsContain": ["not a protocol envelope"] }
+    },
+    {
+      "name": "fenced tool envelope after short preamble is salvaged",
+      "tools": ["search"],
+      "input": "Checking files\n```json\n{\"type\":\"tool_call\",\"name\":\"search\",\"arguments\":{\"q\":\"x\"}}\n```",
+      "expect": { "kind": "tools", "calls": [{ "name": "search", "arguments": { "q": "x" } }] }
+    },
+    {
+      "name": "fenced final envelope is unwrapped",
+      "input": "```json\n{\"type\":\"final\",\"text\":\"hello\"}\n```",
+      "expect": { "kind": "final", "text": "hello" }
+    },
+    {
+      "name": "fenced malformed envelope never leaks as final text",
+      "tools": ["get_color"],
+      "input": "```json\n{\"type\":\"tool_call\",\"name\":\"get_color\",\"arguments\":{\"user\":\"me\"\n```",
+      "expect": { "kind": "invalid", "errorsContain": ["protocol envelope"] }
+    },
+    {
+      "name": "bare tool call payload is salvaged",
+      "tools": ["get_color"],
+      "input": "{\"name\":\"get_color\",\"arguments\":{\"user\":\"me\"}}",
+      "expect": { "kind": "tools", "calls": [{ "name": "get_color", "arguments": { "user": "me" } }] }
+    },
+    {
+      "name": "fenced bare tool call with JSON string arguments is salvaged",
+      "tools": ["get_color"],
+      "input": "```json\n{\"name\":\"get_color\",\"arguments\":\"{\\\"user\\\":\\\"me\\\"}\"}\n```",
+      "expect": { "kind": "tools", "calls": [{ "name": "get_color", "arguments": { "user": "me" } }] }
+    },
+    {
+      "name": "tool call with JSON string arguments validates schema",
+      "tools": ["get_color"],
+      "input": "{\"type\":\"tool_call\",\"name\":\"get_color\",\"arguments\":\"{}\"}",
+      "expect": { "kind": "invalid", "errorsContain": ["user: is required"] }
+    },
+    {
+      "name": "XML tool call block is salvaged",
+      "tools": ["search"],
+      "input": "<tool_call>{\"name\":\"search\",\"arguments\":{\"q\":\"x\"}}</tool_call>",
+      "expect": { "kind": "tools", "calls": [{ "name": "search", "arguments": { "q": "x" } }] }
+    },
+    {
+      "name": "multiple XML tool calls become a batch",
+      "tools": ["search"],
+      "input": "<tool_call>{\"name\":\"search\",\"arguments\":{\"q\":\"a\"}}</tool_call>\n<tool_call>{\"name\":\"search\",\"arguments\":{\"q\":\"b\"}}</tool_call>",
+      "expect": {
+        "kind": "tools",
+        "calls": [
+          { "name": "search", "arguments": { "q": "a" } },
+          { "name": "search", "arguments": { "q": "b" } }
+        ]
+      }
+    },
+    {
+      "name": "malformed XML tool call never leaks as final text",
+      "tools": ["search"],
+      "input": "<tool_call>{\"name\":\"search\",</tool_call>",
+      "expect": { "kind": "invalid", "errorsContain": ["protocol envelope"] }
     }
   ]
 }
