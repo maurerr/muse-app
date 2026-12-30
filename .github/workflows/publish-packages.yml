@@ -11,6 +11,10 @@ permissions:
 
 jobs:
   publish:
+    # The @shroomgaze npm scope belongs to upstream; in forks this
+    # workflow must not run (fork releases publish the container
+    # image via container.yml instead).
+    if: github.repository == 'shroomgaze/muse-app'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
