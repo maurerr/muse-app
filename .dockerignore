@@ -1,0 +1,32 @@
+.git
+.github
+node_modules
+data
+coverage
+.packages
+.tools
+*.tgz
+*.log
+
+# Local state and secrets must never enter the image.
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.bak
+*.backup
+*cookie*.txt
+
+# Not needed at runtime (the Dockerfile copies explicit paths anyway).
+test
+fixtures
+scripts
+docs/*.md
+
+.DS_Store
