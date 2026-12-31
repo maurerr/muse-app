@@ -61,17 +61,12 @@ test("Container workflow publishes on release, nightly, and manual dispatch", ()
   assert.match(workflow, /\$image:nightly/);
 });
 
-test("Dependabot groups minor/patch action bumps and auto-merges only those", () => {
+test("Dependabot groups minor/patch action bumps into one PR", () => {
   const dependabot = read(".github/dependabot.yml");
   assert.match(dependabot, /package-ecosystem: github-actions/);
   assert.match(dependabot, /open-pull-requests-limit: 5/);
   assert.match(dependabot, /update-types: \["minor", "patch"\]/);
-
-  const autoMerge = read(".github/workflows/dependabot-auto-merge.yml");
-  assert.match(autoMerge, /github\.actor == 'dependabot\[bot\]'/);
-  assert.match(autoMerge, /version-update:semver-minor/);
-  assert.match(autoMerge, /version-update:semver-patch/);
-  assert.doesNotMatch(autoMerge, /semver-major/);
+  assert.doesNotMatch(dependabot, /"major"/);
 });
 
 test("Docker docs describe the published image and state volume", () => {

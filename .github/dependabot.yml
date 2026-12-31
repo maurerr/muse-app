@@ -1,6 +1,6 @@
 # Dependabot: keep GitHub Actions pins up to date (weekly PRs).
-# Minor/patch bumps are grouped into one PR and auto-merged by
-# dependabot-auto-merge.yml; majors stay separate for manual review.
+# Minor/patch bumps are grouped into one PR for review; majors stay
+# separate so they get individual attention.
 version: 2
 updates:
   - package-ecosystem: github-actions
