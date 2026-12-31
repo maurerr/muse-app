@@ -45,6 +45,13 @@ test("Container workflow publishes on release, nightly, and manual dispatch", ()
   assert.match(workflow, /^  release:\n    types: \[published\]$/m);
   assert.match(workflow, /^  schedule:\n    - cron: /m);
   assert.match(workflow, /^  workflow_dispatch:$/m);
+  // Pull requests touching the image inputs build and smoke-test only:
+  // path-filtered, and the login/push steps are skipped for them.
+  assert.match(workflow, /^  pull_request:\n    paths:\n      - Dockerfile$/m);
+  assert.match(workflow, /- \.github\/workflows\/container\.yml/);
+  assert.match(workflow, /Build image for smoke test \(amd64, pull request\)/);
+  assert.equal(workflow.match(/if: github\.event_name != 'pull_request'/g).length, 4);
+  assert.match(workflow, /push: false/);
   assert.match(workflow, /packages: write/);
   // The image namespace follows the repository, so the same workflow
   // publishes ghcr.io/shroomgaze/muse-app here and the fork's image in
