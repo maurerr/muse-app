@@ -83,4 +83,10 @@ test("Docker docs describe the published image and state volume", () => {
   const readme = read("README.md");
   assert.match(readme, /ghcr\.io\/shroomgaze\/muse-app:latest/);
   assert.match(readme, /\[DOCKER\.md\]\(DOCKER\.md\)/);
+
+  // The README links to DOCKER.md, so it must ship in the npm package
+  // alongside the README or the link breaks for installed users.
+  const pkg = JSON.parse(read("package.json"));
+  assert.ok(pkg.files.includes("README.md"));
+  assert.ok(pkg.files.includes("DOCKER.md"));
 });
