@@ -92,3 +92,6 @@ and a dashboard asset.
   scheduled run opens a deduped `ci-failure` issue so it is not missed.
 - **Manual**: `workflow_dispatch` does the same build as the nightly
   run, on demand.
+- **Pull request**: changes to the Dockerfile, the workflow, or the
+  files copied into the image trigger a build and smoke test only;
+  nothing is pushed.
