@@ -54,9 +54,14 @@ test("tool prompts frame the reply as a client-side task queue record", async ()
   }];
   const header = protocolHeader({ tools, toolChoice: "auto" });
   assert.match(header, /Produce a JSON record for a client-side task queue/);
+  assert.match(header, /Available tasks are requested by emitting tool_call records/);
+  assert.match(header, /your own Muse tools\/connectors/);
+  assert.match(header, /Do not start background tasks or ask approvals/);
+  assert.match(header, /say you do not know/);
+  assert.match(header, /never emit hatch_widget tokens/);
+  assert.match(header, /plain text list/);
   assert.match(header, /\[RECORD SCHEMA\]/);
   assert.match(header, /Available tasks \(compact signatures\):/);
-  assert.doesNotMatch(header, /hatch_widget/);
 
   const messages = [{ role: "user", content: "find it" }];
   const withTools = buildPrompt({ messages, tools, toolChoice: "auto" });
