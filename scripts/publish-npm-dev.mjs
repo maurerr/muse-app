@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Publish all four muse-app packages to the npm `dev` dist-tag.
 //
-// This script is the guarded half of .github/workflows/publish-npm-dev.yml:
+// This script is the guarded half of .github/workflows/publish-npm-dev.yml,
+// which runs it automatically on push to main (after its test job) and on
+// manual dispatch for dry runs and retries:
 // the workflow proves its identity to npm with OIDC trusted publishing, and
 // this script refuses to publish anything unless the version is synced in
 // all six places, the changelog leads with it, the checkout is the exact

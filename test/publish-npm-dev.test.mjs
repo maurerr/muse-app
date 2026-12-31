@@ -122,13 +122,14 @@ test("pack guard rejects secrets and missing required files", () => {
   );
 });
 
-test("dev workflow is manual, main-only, OIDC-only, and defaults to dry run", () => {
+test("dev workflow auto-publishes on push to main after tests, OIDC-only, manual dry run kept", () => {
   const workflow = readFileSync(
     new URL("../.github/workflows/publish-npm-dev.yml", import.meta.url),
     "utf8",
   );
+  assert.match(workflow, /^\s+push:\n\s+branches: \[main\]/m);
   assert.match(workflow, /workflow_dispatch:/);
-  assert.doesNotMatch(workflow, /^\s+push:/m);
+  assert.match(workflow, /needs: test/);
   assert.match(workflow, /id-token: write/);
   assert.match(workflow, /github\.ref == 'refs\/heads\/main'/);
   assert.match(workflow, /default: true\n\s+type: boolean/);

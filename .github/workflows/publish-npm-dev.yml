@@ -1,12 +1,19 @@
 name: Publish npm dev
 
-# Manual only. This workflow is the npm trusted-publishing identity for the
-# `dev` dist-tag: npm accepts publishes from this exact workflow file in
-# this repository via OIDC, with no npm token and no interactive 2FA.
-# It never touches `latest`; promotion to stable stays a separate,
-# maintainer-gated action (see docs/RELEASING.md).
+# Auto-publishes to the npm `dev` dist-tag on every push to main: if the
+# repo version is not on `dev` yet it is published after the test job
+# passes on that exact commit; otherwise all four packages skip and
+# nothing moves. Manual dispatch remains for dry runs and retries.
+# This workflow is the npm trusted-publishing identity for `dev`: npm
+# accepts publishes from this exact workflow file in this repository via
+# OIDC, with no npm token and no interactive 2FA. It never touches
+# `latest`; promotion to stable stays a separate, maintainer-gated
+# action (see docs/RELEASING.md). Pushing a version bump to main is
+# therefore the dev-publish trigger.
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       version:
@@ -25,47 +32,89 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: publish-npm-dev
   cancel-in-progress: false
 
 jobs:
+  test:
+    name: test (node 24)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install extension test host dependency
+        run: npm install --no-save --ignore-scripts @earendil-works/pi-ai@1.11.0
+      - name: Test
+        run: npm test
+
   publish:
     name: publish dev (trusted publishing)
+    needs: test
     if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: main
+          ref: ${{ github.sha }}
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      - name: Validate inputs
+      - name: Resolve and validate inputs
+        id: inputs
         env:
-          VERSION: ${{ inputs.version }}
-          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          VERSION_INPUT: ${{ inputs.version }}
+          EXPECTED_SHA_INPUT: ${{ inputs.expected_sha }}
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+          PUSH_SHA: ${{ github.sha }}
         run: |
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          version="$VERSION_INPUT"
+          if [ -z "$version" ]; then
+            version=$(node -p "require('./package.json').version")
+          fi
+          expected_sha="$EXPECTED_SHA_INPUT"
+          if [ -z "$expected_sha" ]; then
+            expected_sha="$PUSH_SHA"
+          fi
+          dry_run=false
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            dry_run="$DRY_RUN_INPUT"
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
             echo "version must be clean X.Y.Z"; exit 1
           fi
-          case "$EXPECTED_SHA" in
+          case "$expected_sha" in
             *[!0-9a-f]*|'') echo "expected_sha must be lowercase hex"; exit 1 ;;
           esac
-          test "${#EXPECTED_SHA}" -eq 40 || { echo "expected_sha must be 40 characters"; exit 1; }
-          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA" || {
-            echo "main is at $(git rev-parse HEAD), not $EXPECTED_SHA; refusing to publish a different commit"
+          test "${#expected_sha}" -eq 40 || { echo "expected_sha must be 40 characters"; exit 1; }
+          test "$(git rev-parse HEAD)" = "$expected_sha" || {
+            echo "checkout is $(git rev-parse HEAD), not $expected_sha; refusing to publish a different commit"
             exit 1
           }
+          {
+            echo "version=$version"
+            echo "expected_sha=$expected_sha"
+            echo "dry_run=$dry_run"
+          } >> "$GITHUB_OUTPUT"
+          echo "event=$EVENT_NAME version=$version sha=$expected_sha dry_run=$dry_run"
       - name: Publish all four packages to npm dev
         env:
-          VERSION: ${{ inputs.version }}
-          EXPECTED_SHA: ${{ inputs.expected_sha }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          VERSION: ${{ steps.inputs.outputs.version }}
+          EXPECTED_SHA: ${{ steps.inputs.outputs.expected_sha }}
+          DRY_RUN: ${{ steps.inputs.outputs.dry_run }}
         run: |
           if [ "$DRY_RUN" = "true" ]; then
             node scripts/publish-npm-dev.mjs --version "$VERSION" --expected-sha "$EXPECTED_SHA" --dry-run

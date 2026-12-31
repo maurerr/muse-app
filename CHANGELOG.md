@@ -8,7 +8,7 @@
 
 ### Improvements
 
-- npm `dev` releases now publish through GitHub Actions trusted publishing (OIDC), with no npm token or interactive 2FA. The manually dispatched workflow publishes all four packages to `dev` only, after version-sync, registry, and tarball checks; promotion to `latest` remains a separate maintainer step.
+- npm `dev` releases now publish through GitHub Actions trusted publishing (OIDC), with no npm token or interactive 2FA. Pushing a version bump to `main` publishes all four packages to `dev` only, after tests, version-sync, registry, and tarball checks (manual dispatch remains for dry runs and retries); promotion to `latest` remains a separate maintainer step.
 - Container changes are validated on pull requests with a build and smoke test that pushes nothing, and release tags are checked against the package version.
 
 ### Docs

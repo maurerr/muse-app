@@ -69,13 +69,16 @@ and Packages artifact for it.
    batch (bullet list, user-facing). A test enforces the entry
    exists; the dashboard shows entries between the old and new
    version after an update.
-4. Commit the bump + changelog and push. Wait for CI to pass on the
-   release commit before publishing anything.
-5. Inspect the package contents before publishing (`npm pack --dry-run`
-   for the root package and the built extension packages). The root
-   package includes `docs/` wholesale, so check for local/private files
-   that are gitignored but present on disk.
-6. Publish to npm `dev`, verify, and promote to `latest` (below).
+4. Inspect the package contents before pushing the bump
+   (`npm pack --dry-run` for the root package and the built extension
+   packages). The root package includes `docs/` wholesale, so check
+   for local/private files that are gitignored but present on disk.
+5. Commit the bump + changelog and push. Pushing to `main` triggers
+   the **Publish npm dev** workflow, which runs the tests on that
+   exact commit and then publishes the new version to npm `dev`
+   automatically; a push whose version is already on `dev` skips
+   every package and moves nothing.
+6. Verify the `dev` tags, then promote to `latest` (below).
 7. Only after npm `latest` is verified, create the tag and GitHub
    release. Publishing that release triggers the GitHub Packages
    workflow; verify it afterwards.
@@ -118,12 +121,16 @@ under Trusted Publisher, add a GitHub Actions publisher:
 - Allowed actions: allow direct `npm publish`; do not allow
   `npm dist-tag` for this workflow
 
-Then, for each release, after CI is green on the release commit on
-`main`, run the **Publish npm dev** workflow
-(`.github/workflows/publish-npm-dev.yml`) from `main` with the clean
-`X.Y.Z` version and the full commit SHA. Run it once with
-`dry_run` on (the default), then again with `dry_run` off to publish
-all four packages to `dev`. The workflow never touches `latest`.
+For each release, pushing the bump commit to `main` runs the
+**Publish npm dev** workflow
+(`.github/workflows/publish-npm-dev.yml`) automatically: a test job
+must pass on that exact commit before the publish job runs, and the
+version and SHA are taken from the push itself. A push whose version
+is already on `dev` skips all four packages, so ordinary pushes
+publish nothing; only a version bump publishes. Manual dispatch
+from `main` remains available for a `dry_run` check or a retry, with
+the clean `X.Y.Z` version and the full commit SHA as inputs. The
+workflow never touches `latest`.
 
 ```sh
 .tools/publish-npm.sh stable   # promote the verified @dev version to @latest
@@ -132,8 +139,9 @@ all four packages to `dev`. The workflow never touches `latest`.
 What the dev publish guarantees
 (`scripts/publish-npm-dev.mjs`, run by the workflow):
 
-- Manual dispatch from `main` only, for the exact commit SHA given;
-  refuses a dirty working tree or a different commit.
+- Runs from `main` only (push or manual dispatch), for the exact
+  commit checked out; refuses a dirty working tree or a commit other
+  than the expected SHA.
 - Verifies the version is synced in all six places plus the leading
   `CHANGELOG.md` entry, and that every manifest repository matches
   this repo (trusted-publishing provenance checks it).
