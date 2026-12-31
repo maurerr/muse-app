@@ -1,0 +1,74 @@
+name: Publish npm dev
+
+# Manual only. This workflow is the npm trusted-publishing identity for the
+# `dev` dist-tag: npm accepts publishes from this exact workflow file in
+# this repository via OIDC, with no npm token and no interactive 2FA.
+# It never touches `latest`; promotion to stable stays a separate,
+# maintainer-gated action (see docs/RELEASING.md).
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Clean X.Y.Z version to publish to npm dev (must match the repo)"
+        required: true
+        type: string
+      expected_sha:
+        description: "Full 40-character commit SHA on main to publish from"
+        required: true
+        type: string
+      dry_run:
+        description: "Dry run only (guards + tarball checks, publish nothing)"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-npm-dev
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish dev (trusted publishing)
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Validate inputs
+        env:
+          VERSION: ${{ inputs.version }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "version must be clean X.Y.Z"; exit 1
+          fi
+          case "$EXPECTED_SHA" in
+            *[!0-9a-f]*|'') echo "expected_sha must be lowercase hex"; exit 1 ;;
+          esac
+          test "${#EXPECTED_SHA}" -eq 40 || { echo "expected_sha must be 40 characters"; exit 1; }
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA" || {
+            echo "main is at $(git rev-parse HEAD), not $EXPECTED_SHA; refusing to publish a different commit"
+            exit 1
+          }
+      - name: Publish all four packages to npm dev
+        env:
+          VERSION: ${{ inputs.version }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            node scripts/publish-npm-dev.mjs --version "$VERSION" --expected-sha "$EXPECTED_SHA" --dry-run
+          else
+            node scripts/publish-npm-dev.mjs --version "$VERSION" --expected-sha "$EXPECTED_SHA"
+          fi

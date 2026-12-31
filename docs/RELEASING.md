@@ -99,29 +99,56 @@ new" dialog renders the same groups.
 
 ## Publishing to npm
 
-Publishing is done by the maintainer only, with the local
-`.tools/publish-npm.sh` helper (gitignored, not part of the public
-repo; it needs an interactive npm login / 2FA). Keep a private backup
-of that helper outside the repo; a fresh clone cannot recover it.
-Confirm npm account and 2FA readiness before starting. Contributors
-never publish: changes land through pull requests, and the maintainer
-cuts releases.
+The `dev` channel publishes without an npm token or interactive 2FA,
+through npm trusted publishing (OIDC) from GitHub Actions. The
+`latest` promotion is still a separate maintainer action with the
+local `.tools/publish-npm.sh` helper (gitignored, not part of the
+public repo). Keep a private backup of that helper outside the repo;
+a fresh clone cannot recover it. Contributors never publish: changes
+land through pull requests, and the maintainer cuts releases.
+
+One-time setup, in the npm settings of each of the four packages
+(`muse-app`, `pi-muse-app`, `opencode-muse-app`, `mcp-muse-app`),
+under Trusted Publisher, add a GitHub Actions publisher:
+
+- Organization or user: `shroomgaze`
+- Repository: `muse-app`
+- Workflow filename: `publish-npm-dev.yml`
+- Environment: leave blank
+- Allowed actions: allow direct `npm publish`; do not allow
+  `npm dist-tag` for this workflow
+
+Then, for each release, after CI is green on the release commit on
+`main`, run the **Publish npm dev** workflow
+(`.github/workflows/publish-npm-dev.yml`) from `main` with the clean
+`X.Y.Z` version and the full commit SHA. Run it once with
+`dry_run` on (the default), then again with `dry_run` off to publish
+all four packages to `dev`. The workflow never touches `latest`.
 
 ```sh
-.tools/publish-npm.sh dev      # build extensions, publish all four to @dev
 .tools/publish-npm.sh stable   # promote the verified @dev version to @latest
 ```
 
-What the script guarantees:
+What the dev publish guarantees
+(`scripts/publish-npm-dev.mjs`, run by the workflow):
 
-- Refuses to run with a dirty working tree.
-- Verifies all four package versions match the root version before
-  publishing anything.
-- Skips packages already tagged `dev` at this version, refuses to
-  retag an existing version automatically, and stops if a version is
-  staged awaiting 2FA approval (approve/reject it, then rerun).
-- Polls the registry until each `@dev` tag actually shows the new
-  version (propagation can lag minutes).
+- Manual dispatch from `main` only, for the exact commit SHA given;
+  refuses a dirty working tree or a different commit.
+- Verifies the version is synced in all six places plus the leading
+  `CHANGELOG.md` entry, and that every manifest repository matches
+  this repo (trusted-publishing provenance checks it).
+- Preflights all four packages on the registry before publishing
+  anything: the version must be new and newer than both `latest`
+  and `dev`. Skips packages already tagged `dev` at this version so
+  a partial publish can resume; refuses to retag an existing
+  version automatically.
+- Checks every tarball (`npm pack --dry-run`) for required files and
+  forbidden paths (`.env`, cookies, databases, `scripts/`, tests)
+  before publishing anything.
+- Publishes with `--tag dev` only, strips any token-shaped
+  environment so it cannot silently become a token publish, then
+  polls the registry until each `dev` tag shows the new version and
+  verifies `latest` did not move.
 - `stable` requires all four `@dev` tags to already be at the
   version and asks for typed confirmation before promoting to
   `latest`.
