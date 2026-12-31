@@ -66,6 +66,9 @@ test("Container workflow publishes on release, nightly, and manual dispatch", ()
   assert.match(workflow, /\/v1\/models/);
   assert.match(workflow, /\$image:latest/);
   assert.match(workflow, /\$image:nightly/);
+  // A release tag that disagrees with package.json must not publish
+  // version tags for the wrong version.
+  assert.match(workflow, /does not match package\.json version/);
 });
 
 test("Dependabot groups minor/patch action bumps into one PR", () => {
