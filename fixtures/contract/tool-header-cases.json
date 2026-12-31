@@ -40,9 +40,9 @@
       ],
       "expect": {
         "headerIncludes": [
-          "[TOOL PROTOCOL]",
+          "[RECORD SCHEMA]",
           "Arguments must match the tool signatures below; do not add undeclared arguments or properties.",
-          "Available tools (compact signatures):",
+          "Available tasks (compact signatures):",
           "- get_color(user: string(len 1..)) — Look up a color.",
           "  user: User name",
           "- search(q: string, limit?: integer(1..10), mode?: \"a\"|\"b\") — Search records.",
