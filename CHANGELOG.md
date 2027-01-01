@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.22.0 — 2026-12-31
+
+### Features
+
+- The gateway and dashboard now also ship as a container image, `ghcr.io/shroomgaze/muse-app` (multi-arch `linux/amd64` + `linux/arm64`, with SBOM and build provenance attestations). Stable releases move `latest` and the version tags; `nightly` tracks `main`. The image is smoke-tested before publishing, and `DOCKER.md` is included in the npm package.
+
+### Improvements
+
+- npm `dev` releases now publish through GitHub Actions trusted publishing (OIDC), with no npm token or interactive 2FA. Pushing a version bump to `main` publishes all four packages to `dev` only, after tests, version-sync, registry, and tarball checks (manual dispatch remains for dry runs and retries); promotion to `latest` remains a separate maintainer step.
+- Container changes are validated on pull requests with a build and smoke test that pushes nothing, and release tags are checked against the package version.
+
+### Docs
+
+- Added `DOCKER.md` with container run/Compose examples, data-volume and credential notes, and the image tag scheme, and documented the trusted-publishing release flow in `docs/RELEASING.md`.
+
 ## 0.21.0 — 2026-12-28
 
 ### Features
